@@ -1,10 +1,52 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller recipe for the portable single-file Chess Helper executable."""
+"""PyInstaller recipe for Chess Helper.
+
+Windows: one portable "Chess Helper.exe".
+Linux:   one "chess-helper" binary (packaged further by the release workflow).
+macOS:   "Chess Helper.app".
+"""
 
 import fnmatch
+import re
+import sys
 from pathlib import Path
 
 ROOT = Path(SPECPATH)
+APP_VERSION = re.search(
+    r'^APP_VERSION\s*=\s*"([^"]+)"',
+    (ROOT / "chess_helper" / "config.py").read_text(encoding="utf-8"),
+    re.M,
+).group(1)
+
+
+def _windows_version_file() -> str:
+    """Write the exe's version resource from APP_VERSION (build/ is not in git)."""
+    nums = [int(n) for n in re.findall(r"\d+", APP_VERSION)][:4]
+    nums += [0] * (4 - len(nums))
+    dotted = ".".join(str(n) for n in nums)
+    text = f"""VSVersionInfo(
+  ffi=FixedFileInfo(filevers={tuple(nums)}, prodvers={tuple(nums)}, mask=0x3f, flags=0x0,
+                    OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+  kids=[
+    StringFileInfo([StringTable("040904B0", [
+      StringStruct("CompanyName", "Chess Helper"),
+      StringStruct("FileDescription", "Live chess board analysis with a green move overlay"),
+      StringStruct("FileVersion", "{dotted}"),
+      StringStruct("InternalName", "ChessHelper"),
+      StringStruct("LegalCopyright", "Chess Helper"),
+      StringStruct("OriginalFilename", "Chess Helper.exe"),
+      StringStruct("ProductName", "Chess Helper"),
+      StringStruct("ProductVersion", "{dotted}"),
+    ])]),
+    VarFileInfo([VarStruct("Translation", [1033, 1200])]),
+  ],
+)
+"""
+    path = ROOT / "build" / "version_info.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
 
 # Bundled files the app never loads. Matched (case-insensitively) against the
 # path inside the bundle. The app only imports QtCore/QtGui/QtWidgets, reads
@@ -116,25 +158,46 @@ a.datas = [entry for entry in a.datas if _keep(entry)]
 
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
-    name="Chess Helper",
+common = dict(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
     upx_exclude=[],
-    runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=str(ROOT / "assets" / "icon.ico"),
-    version=str(ROOT / "build" / "version_info.txt"),
 )
+
+if sys.platform == "darwin":
+    # A windowed onefile build is deprecated on macOS; build a normal .app.
+    exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="Chess Helper", **common)
+    coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="Chess Helper")
+    app = BUNDLE(
+        coll,
+        name="Chess Helper.app",
+        icon=str(ROOT / "assets" / "icon.png"),
+        bundle_identifier="io.github.ecl4ts.chesshelper",
+        version=APP_VERSION,
+        info_plist={
+            "CFBundleShortVersionString": APP_VERSION,
+            "NSHighResolutionCapable": True,
+        },
+    )
+else:
+    windows = sys.platform == "win32"
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        name="Chess Helper" if windows else "chess-helper",
+        runtime_tmpdir=None,
+        icon=str(ROOT / "assets" / "icon.ico") if windows else None,
+        version=_windows_version_file() if windows else None,
+        **common,
+    )
