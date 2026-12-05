@@ -1,0 +1,13 @@
+# Build output (rebuild with build.ps1)
+build/
+dist/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Local editor / assistant settings
+.claude/
+
+# Debug images written by the scripts in tools/
+tools/*.png

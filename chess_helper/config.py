@@ -1,0 +1,396 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from pathlib import Path
+from typing import Any
+
+APP_NAME = "Chess Helper"
+APP_ID = "ChessHelper"
+APP_VERSION = "1.1.0"
+
+DEFAULT_HOTKEYS = {
+    "select_board": "Ctrl+Alt+B",
+    "scan_now": "Ctrl+Alt+R",
+    "toggle_auto": "Ctrl+Alt+A",
+    "toggle_overlay": "Ctrl+Alt+H",
+    "auto_detect": "Ctrl+Alt+D",
+    "toggle_engine": "Ctrl+Alt+P",
+    "toggle_turn": "Ctrl+Alt+T",
+    "flip_board": "Ctrl+Alt+F",
+    "copy_fen": "Ctrl+Alt+C",
+    "settings": "Ctrl+Alt+S",
+    "quit": "Ctrl+Alt+Q",
+}
+
+HOTKEY_LABELS = {
+    "select_board": "Select board",
+    "scan_now": "Scan now",
+    "toggle_auto": "Toggle auto-follow",
+    "toggle_overlay": "Show/hide overlay",
+    "auto_detect": "Auto-detect board",
+    "toggle_engine": "Stop/start engine",
+    "toggle_turn": "Switch side to move",
+    "flip_board": "Flip board",
+    "copy_fen": "Copy FEN",
+    "settings": "Settings",
+    "quit": "Quit",
+}
+
+
+# Most candidate moves the overlay can draw (Stockfish MultiPV lines).
+MAX_CANDIDATES = 10
+
+
+# Think-time presets used by every time slider (milliseconds). A non-linear
+# scale keeps short times precise while still allowing up to a minute.
+THINK_TIME_STEPS_MS = [
+    100, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 4000, 5000,
+    7000, 10000, 15000, 20000, 30000, 45000, 60000,
+]
+
+
+def think_time_index(ms: int) -> int:
+    """Index of the preset closest to ``ms``."""
+    return min(range(len(THINK_TIME_STEPS_MS)), key=lambda i: abs(THINK_TIME_STEPS_MS[i] - int(ms)))
+
+
+def format_think_time(ms: int) -> str:
+    seconds = ms / 1000.0
+    if seconds < 10:
+        return f"{seconds:.2f}".rstrip("0").rstrip(".") + " s"
+    return f"{seconds:.0f} s"
+
+
+def appdata_dir() -> Path:
+    base = os.environ.get("APPDATA")
+    path = Path(base) / APP_ID if base else Path.home() / f".{APP_ID.lower()}"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def config_path() -> Path:
+    return appdata_dir() / "config.json"
+
+
+def templates_path() -> Path:
+    return appdata_dir() / "templates.npz"
+
+
+def debug_dir() -> Path:
+    path = appdata_dir() / "debug"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+# Events that can play a sound -> (label, default sound key). Keys are
+# explained in sounds.py: "none", "windows", a bundled stem or "user:<file>".
+SOUND_EVENTS: dict[str, tuple[str, str]] = {
+    "opponent_move": ("Opponent moved", "staplebops-01"),
+    "best_move": ("Best move ready", "yup-01"),
+    "my_move": ("Your move detected", "none"),
+    "warning": ("Needs attention", "nope-03"),
+    "game_over": ("Game over", "alert-01"),
+    "hotkey": ("Hotkey pressed", "none"),
+}
+
+
+def default_sounds() -> dict[str, str]:
+    return {event: default for event, (_label, default) in SOUND_EVENTS.items()}
+
+
+def resource_path(relative: str) -> Path:
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        return Path(base) / relative
+    return Path(__file__).resolve().parent.parent / relative
+
+
+@dataclass
+class BoardConfig:
+    rect: list[int] | None = None  # physical screen pixels: [x, y, w, h]
+    flipped: bool = False  # screen is rotated so black is at the bottom
+    user_color: str = "white"
+    side_to_move: str = "white"
+
+
+@dataclass
+class EngineConfig:
+    kind: str = "auto"  # auto | stockfish | builtin
+    depth: int = 18
+    movetime_ms: int = 2000
+    threads: int = 2
+    hash_mb: int = 256
+    multipv: int = 1
+    stockfish_path: str = ""
+    builtin_depth: int = 4
+    builtin_movetime_ms: int = 2000
+
+
+@dataclass
+class CaptureConfig:
+    # Idle polling interval. While the board is changing it is polled much
+    # faster and read as soon as two consecutive frames agree.
+    interval_ms: int = 120
+    # Optional extra wait after the board stops changing.
+    settle_ms: int = 0
+    # 1 = fixed settle delay after a change (<= 1.1.0), 2 = motion detection.
+    timing_version: int = 2
+    auto_follow: bool = True
+    pixel_change_threshold: float = 0.35  # percent of changed board pixels
+
+
+@dataclass
+class OverlayConfig:
+    enabled: bool = True
+    color: str = "#81B64C"
+    width: int = 10
+    opacity: float = 0.85
+    show_hud: bool = True
+    only_my_turn: bool = True
+    show_opponent_best: bool = False
+    show_coordinates: bool = False
+    # Best move plus up to two runner-up moves drawn as fainter, numbered arrows.
+    arrows: int = 3
+    # Colours of the second- and third-best arrows (the best uses ``color``).
+    color_2: str = "#F2A93B"
+    color_3: str = "#4FA3E8"
+    # Arrows grow out of the moving piece when a new suggestion appears.
+    animate: bool = True
+    # Other moves the engine is weighing (0 = off), drawn as thin arrows in
+    # ``color_candidates`` while it thinks; the search covers this many lines.
+    candidates: int = 5
+    color_candidates: str = "#B07CE8"
+    # Keep the candidate arrows on the board once the search has finished.
+    keep_candidates: bool = True
+    # A thin frame around the watched board: always while the overlay is on;
+    # ``outline_board`` keeps it when the overlay is switched off.
+    outline_board: bool = False
+    color_outline: str = "#81B64C"
+
+
+@dataclass
+class RecognitionConfig:
+    score_threshold: float = 0.70
+    cluster_threshold: float = 0.95
+    # Learn new piece appearances from confirmed legal moves while playing.
+    learn_during_play: bool = True
+    trained: bool = False
+
+
+@dataclass
+class UiConfig:
+    window_geometry: str = ""
+    show_advanced: bool = False
+    close_to_tray: bool = False
+    # Master switch for all sounds (the name is kept for older configs).
+    beep_on_move: bool = False
+    # Event -> sound key; see SOUND_EVENTS.
+    sounds: dict[str, str] = field(default_factory=default_sounds)
+    sound_volume: int = 80  # percent
+
+
+@dataclass
+class Config:
+    board: BoardConfig = field(default_factory=BoardConfig)
+    engine: EngineConfig = field(default_factory=EngineConfig)
+    capture: CaptureConfig = field(default_factory=CaptureConfig)
+    overlay: OverlayConfig = field(default_factory=OverlayConfig)
+    recognition: RecognitionConfig = field(default_factory=RecognitionConfig)
+    ui: UiConfig = field(default_factory=UiConfig)
+    hotkeys: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_HOTKEYS))
+    hotkeys_version: int = 2
+    first_run: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _update_dataclass(obj: Any, data: dict[str, Any]) -> None:
+    for f in fields(obj):
+        if f.name not in data:
+            continue
+        current = getattr(obj, f.name)
+        value = data[f.name]
+        if is_dataclass(current) and isinstance(value, dict):
+            _update_dataclass(current, value)
+        elif f.name == "hotkeys":
+            # Only known actions with string values are kept; a missing action
+            # gets its default, an empty string means "disabled".
+            merged = dict(DEFAULT_HOTKEYS)
+            if isinstance(value, dict):
+                merged.update(
+                    {k: v.strip() for k, v in value.items() if k in DEFAULT_HOTKEYS and isinstance(v, str)}
+                )
+            setattr(obj, f.name, merged)
+        elif is_dataclass(current):
+            # Wrong type for a whole section: keep the defaults.
+            continue
+        else:
+            setattr(obj, f.name, value)
+
+
+def load_config() -> Config:
+    cfg = Config()
+    path = config_path()
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                _update_dataclass(cfg, data)
+                _migrate(cfg, data)
+        except Exception:
+            # Keep defaults if the file is corrupt.
+            pass
+    _sanitize(cfg)
+    return cfg
+
+
+def _migrate(cfg: Config, data: dict[str, Any]) -> None:
+    capture = data.get("capture")
+    old = not isinstance(capture, dict) or capture.get("timing_version", 1) != 2
+    if old:
+        # Older versions saved their slow default timing; anything the user
+        # changed by hand is kept.
+        if cfg.capture.interval_ms == 500:
+            cfg.capture.interval_ms = CaptureConfig.interval_ms
+        if cfg.capture.settle_ms == 120:
+            cfg.capture.settle_ms = CaptureConfig.settle_ms
+    cfg.capture.timing_version = 2
+
+    if not isinstance(data.get("hotkeys_version"), int) or data["hotkeys_version"] < 2:
+        # Ctrl+Alt+Space was the old "Scan now" default, but other programs
+        # (launchers, IME switchers, Claude's quick entry) often own it, so it
+        # silently never fired. Move configs still on that default.
+        if cfg.hotkeys.get("scan_now") == "Ctrl+Alt+Space":
+            cfg.hotkeys["scan_now"] = DEFAULT_HOTKEYS["scan_now"]
+    cfg.hotkeys_version = 2
+
+    ui = data.get("ui")
+    if isinstance(ui, dict) and "sounds" not in ui and isinstance(ui.get("sound"), str):
+        # Up to 1.1 one sound played for every detected move.
+        cfg.ui.sounds = default_sounds()
+        cfg.ui.sounds["opponent_move"] = ui["sound"]
+
+
+def _int(value: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        number = default
+    return max(lo, min(hi, number))
+
+
+def _float(value: Any, default: float, lo: float, hi: float) -> float:
+    try:
+        number = float(value)
+        if number != number:  # NaN
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        number = default
+    return max(lo, min(hi, number))
+
+
+def _bool(value: Any, default: bool) -> bool:
+    return value if isinstance(value, bool) else default
+
+
+def _sanitize(cfg: Config) -> None:
+    """Clamp every field so a hand-edited or corrupt config can never crash."""
+    d_engine, d_capture, d_overlay = EngineConfig(), CaptureConfig(), OverlayConfig()
+    d_recog, d_ui, d_board = RecognitionConfig(), UiConfig(), BoardConfig()
+
+    e = cfg.engine
+    e.depth = _int(e.depth, d_engine.depth, 1, 30)
+    e.movetime_ms = _int(e.movetime_ms, d_engine.movetime_ms, 100, 60000)
+    e.threads = _int(e.threads, d_engine.threads, 1, 32)
+    e.hash_mb = _int(e.hash_mb, d_engine.hash_mb, 16, 4096)
+    e.multipv = _int(e.multipv, d_engine.multipv, 1, 3)
+    e.builtin_depth = _int(e.builtin_depth, d_engine.builtin_depth, 1, 8)
+    e.builtin_movetime_ms = _int(e.builtin_movetime_ms, d_engine.builtin_movetime_ms, 100, 60000)
+    if e.kind not in ("auto", "stockfish", "builtin"):
+        e.kind = "auto"
+    if not isinstance(e.stockfish_path, str):
+        e.stockfish_path = ""
+
+    c = cfg.capture
+    c.interval_ms = _int(c.interval_ms, d_capture.interval_ms, 50, 3000)
+    c.settle_ms = _int(c.settle_ms, d_capture.settle_ms, 0, 1000)
+    c.pixel_change_threshold = _float(c.pixel_change_threshold, d_capture.pixel_change_threshold, 0.0, 20.0)
+    c.auto_follow = _bool(c.auto_follow, d_capture.auto_follow)
+
+    o = cfg.overlay
+    o.width = _int(o.width, d_overlay.width, 3, 24)
+    o.arrows = _int(o.arrows, d_overlay.arrows, 1, 3)
+    o.candidates = _int(o.candidates, d_overlay.candidates, 0, MAX_CANDIDATES)
+    o.opacity = _float(o.opacity, d_overlay.opacity, 0.15, 1.0)
+    for name in ("color", "color_2", "color_3", "color_candidates", "color_outline"):
+        value = getattr(o, name)
+        if not isinstance(value, str) or not value.startswith("#") or len(value) not in (4, 7, 9):
+            setattr(o, name, getattr(d_overlay, name))
+    for name in (
+        "enabled", "show_hud", "only_my_turn", "show_opponent_best", "show_coordinates", "animate",
+        "keep_candidates", "outline_board",
+    ):
+        setattr(o, name, _bool(getattr(o, name), getattr(d_overlay, name)))
+
+    r = cfg.recognition
+    r.score_threshold = _float(r.score_threshold, d_recog.score_threshold, 0.40, 0.95)
+    r.cluster_threshold = _float(r.cluster_threshold, d_recog.cluster_threshold, 0.80, 0.995)
+    r.learn_during_play = _bool(r.learn_during_play, d_recog.learn_during_play)
+    r.trained = _bool(r.trained, d_recog.trained)
+
+    u = cfg.ui
+    if not isinstance(u.window_geometry, str):
+        u.window_geometry = ""
+    for name in ("show_advanced", "close_to_tray", "beep_on_move"):
+        setattr(u, name, _bool(getattr(u, name), getattr(d_ui, name)))
+    u.sound_volume = _int(u.sound_volume, d_ui.sound_volume, 0, 100)
+    from .sounds import is_valid_key
+
+    chosen = u.sounds if isinstance(u.sounds, dict) else {}
+    u.sounds = {
+        event: chosen[event] if is_valid_key(chosen.get(event)) else default
+        for event, default in default_sounds().items()
+    }
+
+    b = cfg.board
+    b.user_color = b.user_color if b.user_color in ("white", "black") else d_board.user_color
+    b.side_to_move = b.side_to_move if b.side_to_move in ("white", "black") else d_board.side_to_move
+    b.flipped = _bool(b.flipped, d_board.flipped)
+    if b.rect is not None:
+        try:
+            rect = [int(v) for v in b.rect]
+            if len(rect) != 4 or rect[2] < 80 or rect[3] < 80:
+                b.rect = None
+            else:
+                b.rect = rect
+        except Exception:
+            b.rect = None
+
+    if not isinstance(cfg.hotkeys, dict):
+        cfg.hotkeys = dict(DEFAULT_HOTKEYS)
+    for key, fallback in DEFAULT_HOTKEYS.items():
+        value = cfg.hotkeys.get(key)
+        if not isinstance(value, str):
+            cfg.hotkeys[key] = fallback  # missing -> default; "" stays disabled
+    for key in list(cfg.hotkeys):
+        if key not in DEFAULT_HOTKEYS:
+            del cfg.hotkeys[key]
+    cfg.first_run = _bool(cfg.first_run, True)
+
+
+def save_config(cfg: Config) -> None:
+    path = config_path()
+    tmp = path.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        # A locked or read-only config must never take the app down.
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass

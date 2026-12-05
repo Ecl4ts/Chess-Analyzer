@@ -1,0 +1,1120 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Callable, Optional, Sequence
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QProgressBar,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .config import (
+    HOTKEY_LABELS,
+    MAX_CANDIDATES,
+    THINK_TIME_STEPS_MS,
+    SOUND_EVENTS,
+    Config,
+    format_think_time,
+)
+from . import sounds
+from .engine import StockfishDownloader, find_stockfish, stockfish_hint_problem
+from .hotkeys import hotkey_available, key_name_for_vk, normalise_hotkey
+from .theme import ACCENT, DANGER, TEXT_MUTED, make_button, refresh
+from .widgets import Card
+
+
+class HotkeyEdit(QLineEdit):
+    """Records a hotkey by pressing it (e.g. hold Ctrl+Alt and press R).
+
+    Backspace or Delete on its own clears the field (hotkey disabled), Esc
+    on its own leaves the field, and Tab moves on as usual. Typing the
+    combination as text is not needed.
+    """
+
+    PROMPT = "Press a key combination…"
+    _MODIFIER_KEYS = {
+        Qt.Key.Key_Control: Qt.KeyboardModifier.ControlModifier,
+        Qt.Key.Key_Alt: Qt.KeyboardModifier.AltModifier,
+        Qt.Key.Key_AltGr: Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier,
+        Qt.Key.Key_Shift: Qt.KeyboardModifier.ShiftModifier,
+        Qt.Key.Key_Meta: Qt.KeyboardModifier.MetaModifier,
+    }
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(text, parent)
+        self._before = text
+        # Text shown before modifiers were pressed; restored if they are
+        # released without a key (None when no combination is in progress).
+        self._restore: Optional[str] = None
+        self.setPlaceholderText("Disabled")
+        self.setClearButtonEnabled(True)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self.setToolTip("Click, then press the key combination. Backspace clears it.")
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        self._before = self.text()
+        self.setPlaceholderText(self.PROMPT)
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self.setPlaceholderText("Disabled")
+
+    def _modifier_text(self, mods) -> list[str]:
+        parts = []
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            parts.append("Ctrl")
+        if mods & Qt.KeyboardModifier.AltModifier:
+            parts.append("Alt")
+        if mods & Qt.KeyboardModifier.ShiftModifier:
+            parts.append("Shift")
+        if mods & Qt.KeyboardModifier.MetaModifier:
+            parts.append("Win")
+        return parts
+
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        mods = event.modifiers()
+        plain = not (mods & ~Qt.KeyboardModifier.KeypadModifier)
+        if plain and key in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+            self.setText("")
+            return
+        if plain and key == Qt.Key.Key_Escape:
+            self.setText(self._before)
+            self.clearFocus()
+            return
+        if plain and key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+            super().keyPressEvent(event)
+            return
+        own = self._MODIFIER_KEYS.get(key)
+        if own is not None:
+            # Only modifiers so far: show them as a hint, keep waiting. Qt
+            # flips a modifier key's own flag in its event, so add it back.
+            held = self._modifier_text(mods | own)
+            self.setPlaceholderText("+".join(held) + "+…" if held else self.PROMPT)
+            if held:
+                if self._restore is None:
+                    self._restore = self.text()
+                self.setText("")
+            return
+        # The virtual-key code is layout independent, so Ctrl+Alt+E still
+        # reads as E on keyboards where that combination types a symbol.
+        name = key_name_for_vk(int(event.nativeVirtualKey()))
+        if name is None:
+            return
+        self._restore = None
+        self.setText("+".join(self._modifier_text(mods) + [name]))
+        self.setPlaceholderText(self.PROMPT)
+
+    def keyReleaseEvent(self, event) -> None:
+        if self._restore is not None:
+            mods = event.modifiers()
+            own = self._MODIFIER_KEYS.get(event.key())
+            if own is not None:
+                mods = mods & ~own
+            held = self._modifier_text(mods)
+            if held:
+                self.setPlaceholderText("+".join(held) + "+…")
+            else:
+                # Modifiers let go without a key: put the old value back.
+                self.setText(self._restore)
+                self._restore = None
+                self.setPlaceholderText(self.PROMPT)
+        super().keyReleaseEvent(event)
+
+
+class SliderRow(QWidget):
+    """Label + slider + value readout.
+
+    With ``values`` the slider walks through that list of presets (for example
+    think times); otherwise it covers ``minimum``..``maximum`` directly.
+    """
+
+    def __init__(
+        self,
+        label: str,
+        minimum: int,
+        maximum: int,
+        value: int,
+        suffix: str = "",
+        step: int = 1,
+        formatter: Optional[Callable[[int], str]] = None,
+        values: Optional[Sequence[int]] = None,
+        tooltip: str = "",
+    ) -> None:
+        super().__init__()
+        self._suffix = suffix
+        self._formatter = formatter
+        self._values = list(values) if values else None
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        self.label = QLabel(label)
+        self.label.setMinimumWidth(150)
+        layout.addWidget(self.label)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        if self._values:
+            self.slider.setRange(0, len(self._values) - 1)
+            self.slider.setSingleStep(1)
+            self.slider.setPageStep(2)
+        else:
+            self.slider.setRange(minimum, maximum)
+            self.slider.setSingleStep(step)
+            self.slider.setPageStep(max(step, (maximum - minimum) // 10))
+        self.slider.setMinimumWidth(160)
+        layout.addWidget(self.slider, 1)
+        # Named value_label (not "value") so it cannot shadow value().
+        self.value_label = QLabel("")
+        self.value_label.setFixedWidth(78)
+        self.value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.value_label.setStyleSheet(f"color: {ACCENT}; font-weight: 600;")
+        layout.addWidget(self.value_label)
+        if tooltip:
+            for widget in (self.label, self.slider):
+                widget.setToolTip(tooltip)
+        self.slider.valueChanged.connect(self._update)
+        self.setValue(value)
+        self._update(self.slider.value())
+
+    def _position_for(self, value: int) -> int:
+        if not self._values:
+            return int(value)
+        return min(range(len(self._values)), key=lambda i: abs(self._values[i] - int(value)))
+
+    def _update(self, position: int) -> None:
+        value = self._values[position] if self._values else position
+        if self._formatter:
+            self.value_label.setText(self._formatter(value))
+        else:
+            self.value_label.setText(f"{value}{self._suffix}")
+
+    def setValue(self, value: int) -> None:
+        self.slider.setValue(self._position_for(value))
+
+    def value(self) -> int:
+        position = self.slider.value()
+        return self._values[position] if self._values else position
+
+
+class SettingsDialog(QDialog):
+    """Edits a :class:`Config` in place when the user saves.
+
+    ``clear_library_requested`` is set when the user asked to forget the
+    learned piece templates; the controller performs it after ``accept``.
+    """
+
+    def __init__(self, parent: Optional[QWidget], cfg: Config, library_size: int = 0) -> None:
+        super().__init__(parent)
+        self.cfg = cfg
+        self._colour = cfg.overlay.color
+        self._colours = [cfg.overlay.color, cfg.overlay.color_2, cfg.overlay.color_3]
+        self._candidate_colour = cfg.overlay.color_candidates
+        self._outline_colour = cfg.overlay.color_outline
+        self._library_size = int(library_size)
+        self.clear_library_requested = False
+        self.setWindowTitle("Settings")
+        self.setModal(True)
+        self.resize(760, 820)
+        self.setMinimumSize(680, 620)
+        self._download: Optional[StockfishDownloader] = None
+        self._probe_timer = QTimer(self)
+        self._probe_timer.setSingleShot(True)
+        self._probe_timer.setInterval(350)
+        self._probe_timer.timeout.connect(self._refresh_stockfish_status)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+        title = QLabel("Settings")
+        title.setProperty("role", "title")
+        layout.addWidget(title)
+        subtitle = QLabel("Engine strength, capture cadence, overlay appearance and global hotkeys.")
+        subtitle.setProperty("role", "muted")
+        layout.addWidget(subtitle)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        body = QWidget()
+        self.body_layout = QVBoxLayout(body)
+        self.body_layout.setContentsMargins(0, 0, 4, 0)
+        self.body_layout.setSpacing(10)
+        scroll.setWidget(body)
+        layout.addWidget(scroll, 1)
+
+        self._build_engine_section()
+        self._build_capture_section()
+        self._build_overlay_section()
+        self._build_sound_section()
+        self._build_app_section()
+        self._build_hotkey_section()
+        self._build_advanced_section()
+        self.body_layout.addStretch(1)
+
+        footer = QHBoxLayout()
+        reset = make_button("Reset defaults", "quiet", 30)
+        reset.setToolTip("Restore every setting on this page to its default (hotkeys included).")
+        reset.clicked.connect(self._reset_defaults)
+        footer.addWidget(reset)
+        self.show_advanced = QCheckBox("Show advanced settings")
+        self.show_advanced.setChecked(self.cfg.ui.show_advanced)
+        self.show_advanced.toggled.connect(self.advanced_card.setVisible)
+        self.advanced_card.setVisible(self.cfg.ui.show_advanced)
+        footer.addWidget(self.show_advanced)
+        footer.addStretch(1)
+        cancel = make_button("Cancel", "secondary", 32)
+        cancel.clicked.connect(self.reject)
+        footer.addWidget(cancel)
+        save = make_button("Save settings", "primary", 44)
+        save.setDefault(True)
+        save.clicked.connect(self._save)
+        footer.addWidget(save)
+        layout.addLayout(footer)
+
+    # ---- section helpers -------------------------------------------------
+    def _card(self, title: str, subtitle: str = "") -> tuple[Card, QVBoxLayout]:
+        card = Card(title, subtitle)
+        self.body_layout.addWidget(card)
+        return card, card.body
+
+    @staticmethod
+    def _micro(text: str) -> QLabel:
+        label = QLabel(text.upper())
+        label.setProperty("role", "micro")
+        return label
+
+    # ---- sections --------------------------------------------------------
+    def _build_engine_section(self) -> None:
+        card, layout = self._card(
+            "Engine",
+            "Stockfish is far stronger. The built-in engine needs nothing installed but is much weaker, "
+            "so it has its own, lower limits.",
+        )
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Engine"))
+        row.addStretch(1)
+        self.engine_kind = QComboBox()
+        self.engine_kind.setFixedWidth(260)
+        self.engine_kind.addItem("Auto (Stockfish, else built-in)", "auto")
+        self.engine_kind.addItem("Stockfish", "stockfish")
+        self.engine_kind.addItem("Built-in", "builtin")
+        idx = self.engine_kind.findData(self.cfg.engine.kind)
+        self.engine_kind.setCurrentIndex(max(0, idx))
+        self.engine_kind.currentIndexChanged.connect(self._engine_changed)
+        row.addWidget(self.engine_kind)
+        layout.addLayout(row)
+
+        layout.addWidget(self._micro("Stockfish"))
+        path_row = QHBoxLayout()
+        self.path_edit = QLineEdit(self.cfg.engine.stockfish_path)
+        self.path_edit.setPlaceholderText("Auto-detected — or choose stockfish.exe / its folder")
+        self.path_edit.setClearButtonEnabled(True)
+        self.path_edit.textChanged.connect(lambda _text: self._probe_timer.start())
+        path_row.addWidget(self.path_edit, 1)
+        self.browse_button = make_button("Browse", "secondary", 30)
+        self.browse_button.clicked.connect(self._browse_stockfish)
+        path_row.addWidget(self.browse_button)
+        self.download_button = make_button("Download", "secondary", 30)
+        self.download_button.setToolTip("Download the latest official Stockfish release from GitHub.")
+        self.download_button.clicked.connect(self._download_clicked)
+        path_row.addWidget(self.download_button)
+        layout.addLayout(path_row)
+
+        self.stockfish_status = QLabel("")
+        self.stockfish_status.setProperty("role", "small")
+        self.stockfish_status.setWordWrap(True)
+        self.stockfish_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.stockfish_status)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setFixedHeight(8)
+        self.progress.hide()
+        layout.addWidget(self.progress)
+
+        self.depth_row = SliderRow(
+            "Search depth",
+            1,
+            30,
+            self.cfg.engine.depth,
+            formatter=lambda v: f"{v} ply",
+            tooltip="Stockfish stops at this depth or the think time, whichever comes first.",
+        )
+        layout.addWidget(self.depth_row)
+        self.time_row = SliderRow(
+            "Max think time",
+            0,
+            0,
+            self.cfg.engine.movetime_ms,
+            values=THINK_TIME_STEPS_MS,
+            formatter=format_think_time,
+        )
+        layout.addWidget(self.time_row)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+        grid.addWidget(QLabel("Threads"), 0, 0)
+        self.threads = QSpinBox()
+        self.threads.setRange(1, 32)
+        self.threads.setValue(self.cfg.engine.threads)
+        self.threads.setFixedHeight(30)
+        grid.addWidget(self.threads, 0, 1)
+        grid.addWidget(QLabel("Hash (MB)"), 0, 2)
+        self.hash_mb = QSpinBox()
+        self.hash_mb.setRange(16, 4096)
+        self.hash_mb.setSingleStep(64)
+        self.hash_mb.setValue(self.cfg.engine.hash_mb)
+        self.hash_mb.setFixedHeight(30)
+        grid.addWidget(self.hash_mb, 0, 3)
+        grid.addWidget(QLabel("Lines (MultiPV)"), 1, 0)
+        self.multipv = QComboBox()
+        self.multipv.setFixedHeight(30)
+        for n in (1, 2, 3):
+            self.multipv.addItem(str(n), n)
+        self.multipv.setCurrentIndex(max(0, min(2, self.cfg.engine.multipv - 1)))
+        grid.addWidget(self.multipv, 1, 1)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        layout.addLayout(grid)
+        self._stockfish_widgets: list[QWidget] = [
+            self.path_edit,
+            self.browse_button,
+            self.download_button,
+            self.depth_row,
+            self.time_row,
+            self.threads,
+            self.hash_mb,
+            self.multipv,
+        ]
+
+        layout.addSpacing(4)
+        layout.addWidget(self._micro("Built-in engine"))
+        self.builtin_depth_row = SliderRow(
+            "Search depth",
+            1,
+            8,
+            self.cfg.engine.builtin_depth,
+            formatter=lambda v: f"{v} ply",
+            tooltip="Each extra ply costs several times more time in the pure-Python engine.",
+        )
+        layout.addWidget(self.builtin_depth_row)
+        self.builtin_time_row = SliderRow(
+            "Max think time",
+            0,
+            0,
+            self.cfg.engine.builtin_movetime_ms,
+            values=THINK_TIME_STEPS_MS,
+            formatter=format_think_time,
+        )
+        layout.addWidget(self.builtin_time_row)
+        self._builtin_widgets: list[QWidget] = [self.builtin_depth_row, self.builtin_time_row]
+        self._engine_changed()
+
+    def _build_capture_section(self) -> None:
+        card, layout = self._card(
+            "Capture",
+            "The board is only re-read while the pieces change. Shorter intervals react faster but use more CPU.",
+        )
+        self.interval_row = SliderRow(
+            "Poll interval",
+            50,
+            3000,
+            self.cfg.capture.interval_ms,
+            step=10,
+            formatter=lambda v: f"{v} ms",
+        )
+        layout.addWidget(self.interval_row)
+        self.settle_row = SliderRow(
+            "Animation settle",
+            0,
+            1000,
+            self.cfg.capture.settle_ms,
+            step=20,
+            formatter=lambda v: f"{v} ms",
+            tooltip="Extra wait after the pieces stop moving before the board is read. "
+            "Usually 0: the board is read as soon as it is still.",
+        )
+        layout.addWidget(self.settle_row)
+        self.auto_follow = QCheckBox("Follow the game automatically")
+        self.auto_follow.setChecked(self.cfg.capture.auto_follow)
+        layout.addWidget(self.auto_follow)
+
+    def _build_overlay_section(self) -> None:
+        card, layout = self._card(
+            "Overlay",
+            "The arrow is click-through, stays on top, and is excluded from screen capture so it can never confuse recognition.",
+        )
+        colour_row = QHBoxLayout()
+        colour_label = QLabel("Arrow colours")
+        colour_label.setMinimumWidth(150)
+        colour_label.setToolTip("Colours of the best, second-best and third-best move arrows. Click one to change it.")
+        colour_row.addWidget(colour_label)
+        self.colour_buttons = []
+        for index in range(3):
+            button = make_button("", "secondary", 30)
+            button.setFixedWidth(84)
+            button.clicked.connect(lambda _=False, i=index: self._pick_colour(i))
+            colour_row.addWidget(button)
+            self.colour_buttons.append(button)
+        self.colour_button = self.colour_buttons[0]
+        colour_row.addStretch(1)
+        layout.addLayout(colour_row)
+        self._update_colour_button()
+
+        self.width_row = SliderRow("Arrow width", 3, 24, self.cfg.overlay.width, formatter=lambda v: f"{v} px")
+        layout.addWidget(self.width_row)
+        self.opacity_row = SliderRow(
+            "Opacity",
+            15,
+            100,
+            int(round(self.cfg.overlay.opacity * 100)),
+            formatter=lambda v: f"{v}%",
+        )
+        layout.addWidget(self.opacity_row)
+
+        arrows_row = QHBoxLayout()
+        arrows_label = QLabel("Arrows on the board")
+        arrows_label.setMinimumWidth(150)
+        arrows_label.setToolTip(
+            "1 shows only the best move. 2 or 3 also show the next-best moves as fainter, numbered arrows."
+        )
+        arrows_row.addWidget(arrows_label)
+        self.arrows = QComboBox()
+        self.arrows.setFixedHeight(30)
+        self.arrows.setFixedWidth(130)
+        for n, text in ((1, "Best move only"), (2, "Top 2 moves"), (3, "Top 3 moves")):
+            self.arrows.addItem(text, n)
+        self.arrows.setCurrentIndex(max(0, min(2, self.cfg.overlay.arrows - 1)))
+        arrows_row.addWidget(self.arrows)
+        arrows_row.addStretch(1)
+        layout.addLayout(arrows_row)
+
+        candidates_row = QHBoxLayout()
+        candidates_label = QLabel("Candidate moves")
+        candidates_label.setMinimumWidth(150)
+        tip = (
+            "Other moves the engine is weighing, drawn as thin arrows in their own colour "
+            "while it thinks. More lines make Stockfish a little slower to reach full depth."
+        )
+        candidates_label.setToolTip(tip)
+        candidates_row.addWidget(candidates_label)
+        self.candidates = QComboBox()
+        self.candidates.setFixedHeight(30)
+        self.candidates.setFixedWidth(130)
+        self.candidates.setToolTip(tip)
+        self.candidates.addItem("Off", 0)
+        for n in range(2, MAX_CANDIDATES + 1):
+            self.candidates.addItem(f"Top {n} moves", n)
+        self._set_candidates(self.cfg.overlay.candidates)
+        candidates_row.addWidget(self.candidates)
+        self.candidate_colour_button = make_button("", "secondary", 30)
+        self.candidate_colour_button.setFixedWidth(84)
+        self.candidate_colour_button.clicked.connect(self._pick_candidate_colour)
+        candidates_row.addWidget(self.candidate_colour_button)
+        candidates_row.addStretch(1)
+        layout.addLayout(candidates_row)
+        self._update_candidate_colour_button()
+        self.keep_candidates = QCheckBox("Keep candidate arrows after the search finishes")
+        self.keep_candidates.setChecked(self.cfg.overlay.keep_candidates)
+        layout.addWidget(self.keep_candidates)
+        self.candidates.currentIndexChanged.connect(self._candidates_changed)
+        self._candidates_changed()
+
+        self.animate = QCheckBox("Animate arrows when a new move is suggested")
+        self.animate.setChecked(self.cfg.overlay.animate)
+        layout.addWidget(self.animate)
+
+        self.show_hud = QCheckBox("Show move + evaluation bar under the board")
+        self.show_hud.setChecked(self.cfg.overlay.show_hud)
+        layout.addWidget(self.show_hud)
+        self.only_my_turn = QCheckBox("Only show advice on my turn")
+        self.only_my_turn.setChecked(self.cfg.overlay.only_my_turn)
+        layout.addWidget(self.only_my_turn)
+        self.show_opponent = QCheckBox("Show the opponent's best reply")
+        self.show_opponent.setChecked(self.cfg.overlay.show_opponent_best)
+        layout.addWidget(self.show_opponent)
+        self.show_coords = QCheckBox("Draw coordinates on the board")
+        self.show_coords.setChecked(self.cfg.overlay.show_coordinates)
+        layout.addWidget(self.show_coords)
+        outline_row = QHBoxLayout()
+        self.outline_board = QCheckBox("Keep the board outline when the overlay is off")
+        self.outline_board.setToolTip(
+            "The board being watched always has a thin frame while the overlay is on. Tick this to keep "
+            "the frame when the overlay is switched off. A brief flash marks a newly selected or detected board."
+        )
+        self.outline_board.setChecked(self.cfg.overlay.outline_board)
+        outline_row.addWidget(self.outline_board)
+        outline_row.addStretch(1)
+        self.outline_colour_button = make_button("", "secondary", 30)
+        self.outline_colour_button.setFixedWidth(84)
+        self.outline_colour_button.clicked.connect(self._pick_outline_colour)
+        outline_row.addWidget(self.outline_colour_button)
+        layout.addLayout(outline_row)
+        self._update_outline_colour_button()
+
+    # ---- sounds -----------------------------------------------------------
+    _ADD_SOUND = "__add__"
+
+    def _fill_sound_combo(self, combo: QComboBox, selected: str) -> None:
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("None", "none")
+        combo.insertSeparator(combo.count())
+        family = None
+        for key, label in sounds.bundled_sounds():
+            this_family = label.rsplit(" ", 1)[0]
+            if family is not None and this_family != family:
+                combo.insertSeparator(combo.count())
+            family = this_family
+            combo.addItem(label, key)
+        combo.insertSeparator(combo.count())
+        combo.addItem("Windows default", "windows")
+        user = sounds.user_sounds()
+        if user:
+            combo.insertSeparator(combo.count())
+            for key, label in user:
+                combo.addItem(f"★ {label}", key)
+        combo.insertSeparator(combo.count())
+        combo.addItem("Add custom sound…", self._ADD_SOUND)
+        index = combo.findData(selected)
+        combo.setCurrentIndex(index if index >= 0 else 0)
+        combo.blockSignals(False)
+        self._sound_choice[combo] = combo.currentData()
+
+    def _refresh_sound_combos(self) -> None:
+        for combo in self.sound_combos.values():
+            self._fill_sound_combo(combo, self._sound_choice.get(combo, "none"))
+
+    def _sound_combo_changed(self, combo: QComboBox) -> None:
+        key = combo.currentData()
+        if key != self._ADD_SOUND:
+            self._sound_choice[combo] = key
+            return
+        previous = self._sound_choice.get(combo, "none")
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose a sound",
+            str(Path.home()),
+            "Sound files (*.wav *.mp3 *.wma);;All files (*)",
+        )
+        new_key = previous
+        if path:
+            try:
+                new_key = sounds.import_sound(path)
+            except Exception as exc:
+                QMessageBox.warning(self, "Sound not added", str(exc))
+        self._sound_choice[combo] = new_key
+        self._refresh_sound_combos()
+        if new_key != previous:
+            self._preview_sound(new_key)
+
+    def _preview_sound(self, key: Optional[str]) -> None:
+        if key and key != self._ADD_SOUND:
+            sounds.player().play(key, self.volume_row.value())
+
+    def _open_sounds_folder(self) -> None:
+        folder = sounds.user_dir(create=True)
+        try:
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not open folder", f"{folder}\n\n{exc}")
+
+    def _build_sound_section(self) -> None:
+        card, layout = self._card(
+            "Sounds",
+            "Pick a sound for each event. To use your own WAV, MP3 or WMA file, choose "
+            "“Add custom sound…” at the bottom of any list.",
+        )
+        self.beep = QCheckBox("Play sounds")
+        self.beep.setChecked(self.cfg.ui.beep_on_move)
+        layout.addWidget(self.beep)
+
+        self.sound_box = QWidget()
+        box = QVBoxLayout(self.sound_box)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(6)
+        self.volume_row = SliderRow("Volume", 5, 100, self.cfg.ui.sound_volume, "%", 5)
+        box.addWidget(self.volume_row)
+
+        self._sound_choice: dict[QComboBox, str] = {}
+        self.sound_combos: dict[str, QComboBox] = {}
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(5)
+        for row, (event, (label, _default)) in enumerate(SOUND_EVENTS.items()):
+            name = QLabel(label)
+            name.setMinimumWidth(150)
+            grid.addWidget(name, row, 0)
+            combo = QComboBox()
+            combo.setFixedHeight(30)
+            combo.setMinimumWidth(190)
+            combo.setMaxVisibleItems(20)
+            self.sound_combos[event] = combo
+            self._fill_sound_combo(combo, self.cfg.ui.sounds.get(event, "none"))
+            combo.currentIndexChanged.connect(lambda _i, c=combo: self._sound_combo_changed(c))
+            grid.addWidget(combo, row, 1)
+            preview = make_button("▶", "secondary", 30, "Play this sound")
+            preview.setFixedWidth(36)
+            preview.clicked.connect(lambda _checked=False, c=combo: self._preview_sound(c.currentData()))
+            grid.addWidget(preview, row, 2)
+        grid.setColumnStretch(1, 1)
+        box.addLayout(grid)
+
+        folder_row = QHBoxLayout()
+        hint = QLabel("“Best move ready” plays on your turn only. ★ marks your own sounds.")
+        hint.setProperty("role", "small")
+        hint.setWordWrap(True)
+        folder_row.addWidget(hint, 1)
+        open_folder = make_button("Open sounds folder", "secondary", 30)
+        open_folder.clicked.connect(self._open_sounds_folder)
+        folder_row.addWidget(open_folder)
+        box.addLayout(folder_row)
+        layout.addWidget(self.sound_box)
+        self.sound_box.setEnabled(self.beep.isChecked())
+        self.beep.toggled.connect(self.sound_box.setEnabled)
+
+    def _build_app_section(self) -> None:
+        card, layout = self._card("Application")
+        self.close_tray = QCheckBox("Close to the system tray instead of quitting")
+        self.close_tray.setChecked(self.cfg.ui.close_to_tray)
+        layout.addWidget(self.close_tray)
+        note = QLabel("Settings, learned pieces, logs and debug images are stored in %APPDATA%\\ChessHelper.")
+        note.setProperty("role", "small")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+    def _build_hotkey_section(self) -> None:
+        card, layout = self._card(
+            "Global hotkeys",
+            "These work from any window, including your browser. Click a field and press the "
+            "combination you want (it needs Ctrl, Alt or Win). Backspace disables a hotkey.",
+        )
+        self.hotkey_edits: dict[str, QLineEdit] = {}
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(5)
+        for row, (action, name) in enumerate(HOTKEY_LABELS.items()):
+            label = QLabel(name)
+            label.setMinimumWidth(150)
+            grid.addWidget(label, row, 0)
+            edit = HotkeyEdit(self.cfg.hotkeys.get(action, ""))
+            edit.setFixedHeight(28)
+            edit.textChanged.connect(lambda _text: self._validate_hotkeys())
+            grid.addWidget(edit, row, 1)
+            self.hotkey_edits[action] = edit
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+        self.hotkey_error = QLabel("")
+        self.hotkey_error.setProperty("role", "small")
+        self.hotkey_error.setStyleSheet(f"color: {DANGER};")
+        self.hotkey_error.setWordWrap(True)
+        self.hotkey_error.hide()
+        layout.addWidget(self.hotkey_error)
+        self._validate_hotkeys()
+
+    def _build_advanced_section(self) -> None:
+        card, layout = self._card(
+            "Recognition (advanced)",
+            "Fine-tune how strictly squares are matched against the learned piece set. "
+            "The defaults work for most boards.",
+        )
+        self.advanced_card = card
+        self.score_row = SliderRow(
+            "Match threshold",
+            40,
+            95,
+            int(round(self.cfg.recognition.score_threshold * 100)),
+            formatter=lambda v: f"{v / 100:.2f}",
+            tooltip="Minimum similarity for a square to count as a known piece. "
+            "Higher = fewer wrong pieces but more unknown squares.",
+        )
+        layout.addWidget(self.score_row)
+        self.cluster_row = SliderRow(
+            "Grouping threshold",
+            800,
+            995,
+            int(round(self.cfg.recognition.cluster_threshold * 1000)),
+            step=5,
+            formatter=lambda v: f"{v / 1000:.3f}",
+            tooltip="How similar two squares must be to share a group when you label pieces.",
+        )
+        layout.addWidget(self.cluster_row)
+        self.change_row = SliderRow(
+            "Change sensitivity",
+            0,
+            100,
+            int(round(self.cfg.capture.pixel_change_threshold * 20)),
+            formatter=lambda v: f"{v / 20:.2f}%",
+            tooltip="Share of board pixels that must change before the board is re-read. "
+            "Raise it if hover effects or clocks trigger needless scans.",
+        )
+        layout.addWidget(self.change_row)
+        self.learn_play = QCheckBox("Learn new piece appearances from confirmed moves")
+        self.learn_play.setToolTip(
+            "When a scan matches a legal move with high confidence, the moved piece is added to the library."
+        )
+        self.learn_play.setChecked(self.cfg.recognition.learn_during_play)
+        layout.addWidget(self.learn_play)
+
+        library_row = QHBoxLayout()
+        self.library_label = QLabel("")
+        self.library_label.setProperty("role", "small")
+        library_row.addWidget(self.library_label, 1)
+        self.clear_library_button = make_button("Clear learned pieces", "danger", 30)
+        self.clear_library_button.clicked.connect(self._clear_library)
+        library_row.addWidget(self.clear_library_button)
+        layout.addLayout(library_row)
+        self._update_library_label()
+
+    # ---- engine actions --------------------------------------------------
+    def _engine_changed(self) -> None:
+        kind = self.engine_kind.currentData()
+        stockfish = kind in ("auto", "stockfish")
+        builtin = kind in ("auto", "builtin")
+        downloading = self._download is not None
+        for widget in self._stockfish_widgets:
+            widget.setEnabled(stockfish or (widget is self.download_button and downloading))
+        for widget in self._builtin_widgets:
+            widget.setEnabled(builtin)
+        self._refresh_stockfish_status()
+
+    def _set_status(self, text: str, colour: str) -> None:
+        self.stockfish_status.setText(text)
+        self.stockfish_status.setStyleSheet(f"color: {colour};")
+
+    def _refresh_stockfish_status(self) -> None:
+        if self._download is not None:
+            return
+        kind = self.engine_kind.currentData()
+        if kind == "builtin":
+            self._set_status("Using the self-contained engine; the Stockfish settings are ignored.", TEXT_MUTED)
+            return
+        hint = self.path_edit.text().strip()
+        problem = stockfish_hint_problem(hint)
+        found = find_stockfish(hint)
+        if problem:
+            if found:
+                self._set_status(f"{problem} Auto-detected instead: {found}", DANGER)
+            else:
+                self._set_status(f"{problem} The built-in engine will be used.", DANGER)
+        elif found:
+            self._set_status(f"Found: {found}", ACCENT)
+        else:
+            self._set_status(
+                "Stockfish not found — click Download, or point to stockfish.exe. "
+                "Until then the built-in engine is used.",
+                TEXT_MUTED,
+            )
+
+    def _browse_stockfish(self) -> None:
+        start = self.path_edit.text().strip()
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose Stockfish executable", start, "Executable (*.exe);;All files (*)"
+        )
+        if path:
+            self.path_edit.setText(path)
+            self._probe_timer.stop()
+            self._refresh_stockfish_status()
+
+    def _download_clicked(self) -> None:
+        if self._download is not None:
+            self._download.cancel()
+            self.download_button.setEnabled(False)
+            self._set_status("Cancelling…", TEXT_MUTED)
+            return
+        self.progress.show()
+        self.progress.setValue(0)
+        self._set_status("Contacting GitHub for the official Stockfish release…", TEXT_MUTED)
+        # No parent: the worker thread must never outlive its QObject.
+        self._download = StockfishDownloader()
+        self._download.progress.connect(self._download_progress)
+        self._download.finished.connect(self._download_finished)
+        self._download.failed.connect(self._download_failed)
+        self.download_button.setText("Cancel download")
+        self._download.start()
+
+    def _download_progress(self, value: int, text: str) -> None:
+        self.progress.setValue(value)
+        self._set_status(text, TEXT_MUTED)
+
+    def _download_done(self) -> None:
+        self._download = None
+        self.progress.hide()
+        self.download_button.setText("Download")
+        self._engine_changed()
+
+    def _download_finished(self, path: str) -> None:
+        self._download_done()
+        self.path_edit.setText(path)
+        self._probe_timer.stop()
+        self._set_status(f"Stockfish ready: {path}", ACCENT)
+
+    def _download_failed(self, message: str) -> None:
+        self._download_done()
+        if message.lower().startswith("download cancelled"):
+            self._set_status("Download cancelled.", TEXT_MUTED)
+        else:
+            self._set_status(f"Download failed: {message}", DANGER)
+
+    def done(self, result: int) -> None:
+        # Closing the dialog (Save, Cancel, Esc or the title bar) stops a download.
+        if self._download is not None:
+            self._download.cancel()
+            try:
+                self._download.progress.disconnect(self._download_progress)
+                self._download.finished.disconnect(self._download_finished)
+                self._download.failed.disconnect(self._download_failed)
+            except (RuntimeError, TypeError):
+                pass
+            self._download = None
+        self._probe_timer.stop()
+        super().done(result)
+
+    # ---- other actions ---------------------------------------------------
+    _COLOUR_NAMES = ("Best move", "2nd best", "3rd best")
+
+    def _pick_colour(self, index: int = 0) -> None:
+        colour = QColorDialog.getColor(
+            QColor(self._colours[index]), self, f"{self._COLOUR_NAMES[index]} arrow colour"
+        )
+        if colour.isValid():
+            self._colours[index] = colour.name()
+            self._update_colour_button()
+
+    def _set_candidates(self, value: int) -> None:
+        index = self.candidates.findData(int(value))
+        if index < 0:
+            index = self.candidates.findData(min(MAX_CANDIDATES, max(2, int(value)))) if value else 0
+        self.candidates.setCurrentIndex(max(0, index))
+
+    def _candidates_changed(self, _index: int = 0) -> None:
+        on = bool(self.candidates.currentData())
+        self.candidate_colour_button.setEnabled(on)
+        self.keep_candidates.setEnabled(on)
+
+    def _pick_candidate_colour(self) -> None:
+        colour = QColorDialog.getColor(QColor(self._candidate_colour), self, "Candidate arrow colour")
+        if colour.isValid():
+            self._candidate_colour = colour.name()
+            self._update_candidate_colour_button()
+
+    def _pick_outline_colour(self) -> None:
+        colour = QColorDialog.getColor(QColor(self._outline_colour), self, "Board outline colour")
+        if colour.isValid():
+            self._outline_colour = colour.name()
+            self._update_outline_colour_button()
+
+    def _update_outline_colour_button(self) -> None:
+        colour = self._outline_colour
+        self.outline_colour_button.setText("Outline")
+        self.outline_colour_button.setToolTip(f"Board outline: {colour.upper()}")
+        text = "#1E1D1B" if QColor(colour).lightness() > 110 else "#FFFFFF"
+        self.outline_colour_button.setStyleSheet(
+            f"background: {colour}; color: {text}; font-weight: 700; border: none; border-radius: 6px;"
+        )
+
+    def _update_candidate_colour_button(self) -> None:
+        colour = self._candidate_colour
+        self.candidate_colour_button.setText("Colour")
+        self.candidate_colour_button.setToolTip(f"Candidate arrows: {colour.upper()}")
+        text = "#1E1D1B" if QColor(colour).lightness() > 110 else "#FFFFFF"
+        self.candidate_colour_button.setStyleSheet(
+            f"QPushButton {{ background: {colour}; color: {text}; font-weight: 700; border: none; border-radius: 6px; }}"
+            f" QPushButton:disabled {{ background: #3A3936; color: #8A8984; }}"
+        )
+
+    def _update_colour_button(self) -> None:
+        self._colour = self._colours[0]
+        for button, name, colour in zip(self.colour_buttons, ("Best", "2nd", "3rd"), self._colours):
+            button.setText(name)
+            button.setToolTip(f"{name} arrow: {colour.upper()}")
+            text = "#1E1D1B" if QColor(colour).lightness() > 110 else "#FFFFFF"
+            button.setStyleSheet(
+                f"background: {colour}; color: {text}; font-weight: 700; border: none; border-radius: 6px;"
+            )
+
+    def _update_library_label(self) -> None:
+        if self.clear_library_requested:
+            self.library_label.setText("Learned pieces will be cleared when you save.")
+            self.clear_library_button.setEnabled(False)
+        elif self._library_size:
+            self.library_label.setText(f"{self._library_size} learned piece samples.")
+            self.clear_library_button.setEnabled(True)
+        else:
+            self.library_label.setText("No learned pieces yet — the bundled recogniser is used.")
+            self.clear_library_button.setEnabled(False)
+
+    def _clear_library(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Clear learned pieces",
+            "Forget every learned piece appearance? Chess Helper will fall back to automatic "
+            "detection and re-learn your board on the next scan.\n\nThis happens when you save.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.clear_library_requested = True
+            self._update_library_label()
+
+    def _hotkey_problems(self) -> tuple[dict[str, str], dict[str, str]]:
+        """Return ({action: normalised}, {action: error})."""
+        normalised: dict[str, str] = {}
+        errors: dict[str, str] = {}
+        seen: dict[str, str] = {}
+        for action, edit in self.hotkey_edits.items():
+            text = edit.text().strip()
+            try:
+                value = normalise_hotkey(text)
+            except ValueError as exc:
+                errors[action] = str(exc)
+                continue
+            normalised[action] = value
+            if value:
+                other = seen.get(value.lower())
+                if other is not None:
+                    errors[action] = f"{value} is also used for {HOTKEY_LABELS[other]}."
+                    continue
+                seen[value.lower()] = action
+                # The app's own hotkeys are switched off while Settings is
+                # open, so a combination that cannot be registered now is
+                # owned by another program and would never fire.
+                if not hotkey_available(value):
+                    errors[action] = f"{value} is already used by another program. Pick another combination."
+        return normalised, errors
+
+    def _validate_hotkeys(self) -> bool:
+        _normalised, errors = self._hotkey_problems()
+        for action, edit in self.hotkey_edits.items():
+            bad = action in errors
+            if edit.property("error") != bad:
+                edit.setProperty("error", bad)
+                refresh(edit)
+            edit.setToolTip(errors.get(action, ""))
+        if errors:
+            action, message = next(iter(errors.items()))
+            self.hotkey_error.setText(f"{HOTKEY_LABELS[action]}: {message}")
+            self.hotkey_error.show()
+        else:
+            self.hotkey_error.hide()
+        return not errors
+
+    def _reset_defaults(self) -> None:
+        defaults = Config()
+        self.engine_kind.setCurrentIndex(max(0, self.engine_kind.findData(defaults.engine.kind)))
+        self.path_edit.setText("")
+        self.depth_row.setValue(defaults.engine.depth)
+        self.time_row.setValue(defaults.engine.movetime_ms)
+        self.threads.setValue(defaults.engine.threads)
+        self.hash_mb.setValue(defaults.engine.hash_mb)
+        self.multipv.setCurrentIndex(0)
+        self.builtin_depth_row.setValue(defaults.engine.builtin_depth)
+        self.builtin_time_row.setValue(defaults.engine.builtin_movetime_ms)
+        self.interval_row.setValue(defaults.capture.interval_ms)
+        self.settle_row.setValue(defaults.capture.settle_ms)
+        self.auto_follow.setChecked(defaults.capture.auto_follow)
+        self._colours = [defaults.overlay.color, defaults.overlay.color_2, defaults.overlay.color_3]
+        self._update_colour_button()
+        self.animate.setChecked(defaults.overlay.animate)
+        self.width_row.setValue(defaults.overlay.width)
+        self.opacity_row.setValue(int(round(defaults.overlay.opacity * 100)))
+        self.arrows.setCurrentIndex(defaults.overlay.arrows - 1)
+        self._set_candidates(defaults.overlay.candidates)
+        self._candidate_colour = defaults.overlay.color_candidates
+        self._update_candidate_colour_button()
+        self.keep_candidates.setChecked(defaults.overlay.keep_candidates)
+        self.outline_board.setChecked(defaults.overlay.outline_board)
+        self._outline_colour = defaults.overlay.color_outline
+        self._update_outline_colour_button()
+        self.show_hud.setChecked(defaults.overlay.show_hud)
+        self.only_my_turn.setChecked(defaults.overlay.only_my_turn)
+        self.show_opponent.setChecked(defaults.overlay.show_opponent_best)
+        self.show_coords.setChecked(defaults.overlay.show_coordinates)
+        self.beep.setChecked(defaults.ui.beep_on_move)
+        self.volume_row.setValue(defaults.ui.sound_volume)
+        for event, combo in self.sound_combos.items():
+            self._fill_sound_combo(combo, defaults.ui.sounds.get(event, "none"))
+        self.close_tray.setChecked(defaults.ui.close_to_tray)
+        self.score_row.setValue(int(round(defaults.recognition.score_threshold * 100)))
+        self.cluster_row.setValue(int(round(defaults.recognition.cluster_threshold * 1000)))
+        self.change_row.setValue(int(round(defaults.capture.pixel_change_threshold * 20)))
+        self.learn_play.setChecked(defaults.recognition.learn_during_play)
+        for action, value in defaults.hotkeys.items():
+            if action in self.hotkey_edits:
+                self.hotkey_edits[action].setText(value)
+        self._engine_changed()
+
+    def _save(self) -> None:
+        normalised, errors = self._hotkey_problems()
+        if errors:
+            self._validate_hotkeys()
+            action, message = next(iter(errors.items()))
+            QMessageBox.warning(self, "Invalid hotkey", f"{HOTKEY_LABELS[action]}: {message}")
+            self.hotkey_edits[action].setFocus()
+            self.hotkey_edits[action].selectAll()
+            return
+        for action, value in normalised.items():
+            self.cfg.hotkeys[action] = value
+        e = self.cfg.engine
+        e.kind = self.engine_kind.currentData()
+        e.stockfish_path = self.path_edit.text().strip().strip('"')
+        e.depth = self.depth_row.value()
+        e.movetime_ms = self.time_row.value()
+        e.threads = self.threads.value()
+        e.hash_mb = self.hash_mb.value()
+        e.multipv = self.multipv.currentData()
+        e.builtin_depth = self.builtin_depth_row.value()
+        e.builtin_movetime_ms = self.builtin_time_row.value()
+        c = self.cfg.capture
+        c.interval_ms = self.interval_row.value()
+        c.settle_ms = self.settle_row.value()
+        c.auto_follow = self.auto_follow.isChecked()
+        c.pixel_change_threshold = self.change_row.value() / 20.0
+        o = self.cfg.overlay
+        o.width = self.width_row.value()
+        o.color, o.color_2, o.color_3 = self._colours
+        o.animate = self.animate.isChecked()
+        o.opacity = self.opacity_row.value() / 100.0
+        o.arrows = int(self.arrows.currentData())
+        o.candidates = int(self.candidates.currentData())
+        o.color_candidates = self._candidate_colour
+        o.keep_candidates = self.keep_candidates.isChecked()
+        o.outline_board = self.outline_board.isChecked()
+        o.color_outline = self._outline_colour
+        o.show_hud = self.show_hud.isChecked()
+        o.only_my_turn = self.only_my_turn.isChecked()
+        o.show_opponent_best = self.show_opponent.isChecked()
+        o.show_coordinates = self.show_coords.isChecked()
+        r = self.cfg.recognition
+        r.score_threshold = self.score_row.value() / 100.0
+        r.cluster_threshold = self.cluster_row.value() / 1000.0
+        r.learn_during_play = self.learn_play.isChecked()
+        u = self.cfg.ui
+        u.beep_on_move = self.beep.isChecked()
+        u.sound_volume = self.volume_row.value()
+        u.sounds = {
+            event: self._sound_choice.get(combo, u.sounds.get(event, "none"))
+            for event, combo in self.sound_combos.items()
+        }
+        u.close_to_tray = self.close_tray.isChecked()
+        u.show_advanced = self.show_advanced.isChecked()
+        self.accept()
