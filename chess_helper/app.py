@@ -44,7 +44,8 @@ from .config import (
 from .engine import EngineBridge, find_stockfish
 from .hotkeys import HotkeyManager
 from .main_window import FenDialog, MainWindow
-from .overlay import OverlayWindow
+from .overlay import HUD_ROW, OverlayWindow
+from .overlay_controls import KeybindsPanel, OverlayButtons
 from .piece_id import (
     AutoPieceIdentifier,
     AutoResult,
@@ -96,6 +97,14 @@ class Controller(QObject):
 
         self.capture = ScreenCapture()
         self.overlay = OverlayWindow()
+        # Clickable extras: auto-detect, swap-side and keybinds buttons beside
+        # the move panel, and the keybinds list they open (the overlay ignores clicks).
+        self.overlay_buttons = OverlayButtons()
+        self.overlay_buttons.detect_clicked.connect(self.auto_detect_board)
+        self.overlay_buttons.swap_clicked.connect(self.toggle_turn)
+        self.overlay_buttons.keybinds_clicked.connect(self.toggle_keybinds)
+        self.keybinds_panel = KeybindsPanel()
+        self.keybinds_panel.closed.connect(lambda: self.overlay_buttons.set_keybinds_open(False))
         self.engine = EngineBridge(self)
         self.engine.info.connect(self._engine_info)
         self.engine.finished.connect(self._engine_finished)
@@ -188,6 +197,8 @@ class Controller(QObject):
         self.engine.shutdown()
         self.capture.close()
         self.hotkeys.close()
+        self.keybinds_panel.close()
+        self.overlay_buttons.close()
         self.overlay.close()
         sounds.player().close()
         if self.window is not None:
@@ -249,6 +260,7 @@ class Controller(QObject):
     def _register_hotkeys(self) -> None:
         self.hotkeys.register(self.cfg.hotkeys)
         self.hotkey_warning = self._hotkey_failure_text()
+        self._refresh_keybinds()
         if self.hotkey_warning:
             log.warning(self.hotkey_warning)
             if not self.thinking:
@@ -256,6 +268,7 @@ class Controller(QObject):
 
     def _hotkeys_failed(self, failures: list[str]) -> None:
         self.hotkey_warning = self._hotkey_failure_text()
+        self._refresh_keybinds()
         if self.window is not None and self.hotkey_warning:
             self.window.notify("Chess Helper", self.hotkey_warning)
         self._touch()
@@ -1816,7 +1829,92 @@ class Controller(QObject):
             self.cfg.overlay.outline_board,
             self.cfg.overlay.color_outline,
         )
+        reserve = OverlayButtons.total_size().width() + 6 if self.cfg.overlay.show_buttons else 0
+        self.overlay.set_button_reserve(reserve)
         return True
+
+    def _overlay_to_global(self, rect: QRectF) -> QRectF:
+        origin = self.overlay.geometry().topLeft()
+        return rect.translated(origin.x(), origin.y())
+
+    def _place_overlay_controls(self, enabled: bool) -> None:
+        """Put the swap-side / keybinds buttons at the end of the move panel
+        (or beside the board when the panel is hidden), above the overlay."""
+        buttons = self.overlay_buttons
+        if not enabled or not self.cfg.overlay.show_buttons:
+            buttons.hide()
+            self.keybinds_panel.close_panel()
+            return
+        size = OverlayButtons.total_size()
+        screen = QRectF(self.overlay.geometry())
+        hud = self.overlay.hud_rect()
+        if hud is not None:
+            local = QRectF(
+                hud.right() - 8 - size.width(),
+                hud.top() + (HUD_ROW - size.height()) / 2.0,
+                size.width(),
+                size.height(),
+            )
+            spot = self._overlay_to_global(local)
+        else:
+            board = self._overlay_to_global(self.overlay.board_rect())
+            x = board.right() - size.width()
+            if board.bottom() + 8 + size.height() <= screen.bottom():
+                y = board.bottom() + 8
+            elif board.top() - 8 - size.height() >= screen.top():
+                y = board.top() - 8 - size.height()
+            else:
+                y = board.top() + 6
+                x -= 6
+            spot = QRectF(x, y, size.width(), size.height())
+        pos = spot.topLeft().toPoint()
+        if buttons.pos() != pos:
+            buttons.move(pos)
+        buttons.set_turn(None if self.board is None else bool(self.board.turn))
+        if not buttons.isVisible():
+            buttons.set_hotkeys(self.cfg.hotkeys)
+            buttons.show()
+        try:
+            raise_no_activate(int(buttons.winId()))
+        except Exception:
+            pass
+        if self.keybinds_panel.isVisible():
+            self._place_keybinds()
+
+    def toggle_keybinds(self) -> None:
+        """Open or close the panel listing every hotkey."""
+        panel = self.keybinds_panel
+        if panel.isVisible():
+            panel.close_panel()
+            return
+        self._refresh_keybinds(force=True)
+        self._place_keybinds()
+        panel.show()
+        try:
+            raise_no_activate(int(panel.winId()))
+        except Exception:
+            pass
+        self.overlay_buttons.set_keybinds_open(True)
+
+    def _refresh_keybinds(self, force: bool = False) -> None:
+        self.overlay_buttons.set_hotkeys(self.cfg.hotkeys)
+        if force or self.keybinds_panel.isVisible():
+            self.keybinds_panel.set_hotkeys(self.cfg.hotkeys, self.hotkeys.failed)
+            if self.keybinds_panel.isVisible():
+                self._place_keybinds()
+
+    def _place_keybinds(self) -> None:
+        """Centre the keybinds panel over the board, kept on its screen."""
+        panel = self.keybinds_panel
+        panel.adjustSize()
+        screen = QRectF(self.overlay.geometry())
+        board = self._overlay_to_global(self.overlay.board_rect())
+        w, h = panel.width(), panel.height()
+        x = board.center().x() - w / 2.0
+        y = board.center().y() - h / 2.0
+        x = max(screen.left() + 4, min(x, screen.right() - w - 4))
+        y = max(screen.top() + 4, min(y, screen.bottom() - h - 4))
+        panel.move(int(round(x)), int(round(y)))
 
     def _update_overlay(self) -> None:
         """Keep the overlay on screen whenever it is enabled and a board region
@@ -1843,6 +1941,7 @@ class Controller(QObject):
             raise_no_activate(int(self.overlay.winId()))
         except Exception:
             pass
+        self._place_overlay_controls(enabled)
 
     def _engine_meta(self, info: dict) -> str:
         bits = [str(info.get("engine") or self.engine_name)]
@@ -1957,6 +2056,9 @@ class Controller(QObject):
         return out
 
     def _hide_overlay(self) -> None:
+        self.keybinds_panel.close_panel()
+        if self.overlay_buttons.isVisible():
+            self.overlay_buttons.hide()
         if self.overlay.isVisible():
             self.overlay.hide()
 

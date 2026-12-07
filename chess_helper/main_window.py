@@ -49,6 +49,9 @@ from .widgets import (
     micro,
 )
 
+# Hotkeys listed under the sidebar (every one is in the overlay's Keybinds panel).
+SIDEBAR_HOTKEYS = ("select_board", "scan_now", "toggle_overlay", "auto_detect", "toggle_engine", "toggle_turn")
+
 
 class FenDialog(QDialog):
     def __init__(self, parent: QWidget, fen: str = "") -> None:
@@ -570,14 +573,14 @@ class MainWindow(QMainWindow):
     def _refresh_hotkey_hint(self) -> None:
         lines = []
         failed = getattr(getattr(self.controller, "hotkeys", None), "failed", {}) or {}
-        for action in ("select_board", "scan_now", "toggle_overlay", "auto_detect", "toggle_engine"):
+        for action in SIDEBAR_HOTKEYS:
             key = self.cfg.hotkeys.get(action, "")
             if key:
                 note = "  — taken by another app" if action in failed else ""
                 lines.append(f"{HOTKEY_LABELS[action]}  {key}{note}")
         # Any other hotkey that could not be registered is worth knowing too.
         for action, key in failed.items():
-            if action not in ("select_board", "scan_now", "toggle_overlay", "auto_detect", "toggle_engine"):
+            if action not in SIDEBAR_HOTKEYS:
                 lines.append(f"{HOTKEY_LABELS.get(action, action)}  {key}  — taken by another app")
         self.hotkey_hint.setText("\n".join(lines))
         self.hotkey_hint.setVisible(bool(lines))

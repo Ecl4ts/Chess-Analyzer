@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v1.1.0 to build every platform and publish a GitHub release.
+# Push a tag like v26.1.0 (year.feature.fix) to build every platform and publish a GitHub release.
 # "Run workflow" (manual) builds and smoke-tests everything without publishing.
 on:
   push:

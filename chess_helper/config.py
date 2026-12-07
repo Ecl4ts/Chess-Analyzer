@@ -9,7 +9,7 @@ from typing import Any
 
 APP_NAME = "Chess Helper"
 APP_ID = "ChessHelper"
-APP_VERSION = "1.1.0"
+APP_VERSION = "26.1.0"
 
 DEFAULT_HOTKEYS = {
     "select_board": "Ctrl+Alt+B",
@@ -169,6 +169,8 @@ class OverlayConfig:
     # ``outline_board`` keeps it when the overlay is switched off.
     outline_board: bool = False
     color_outline: str = "#81B64C"
+    # Auto-detect, swap-side and keybinds buttons at the end of the move panel.
+    show_buttons: bool = True
 
 
 @dataclass

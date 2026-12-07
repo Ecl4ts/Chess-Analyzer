@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
@@ -35,7 +36,13 @@ from .config import (
     format_think_time,
 )
 from . import sounds
-from .engine import StockfishDownloader, find_stockfish, stockfish_hint_problem
+from .engine import (
+    STOCKFISH_GITHUB_URL,
+    STOCKFISH_ZIP_NAME,
+    StockfishDownloader,
+    find_stockfish,
+    stockfish_hint_problem,
+)
 from .hotkeys import hotkey_available, key_name_for_vk, normalise_hotkey
 from .theme import ACCENT, DANGER, TEXT_MUTED, make_button, refresh
 from .widgets import Card
@@ -332,8 +339,13 @@ class SettingsDialog(QDialog):
         self.browse_button = make_button("Browse", "secondary", 30)
         self.browse_button.clicked.connect(self._browse_stockfish)
         path_row.addWidget(self.browse_button)
-        self.download_button = make_button("Download", "secondary", 30)
-        self.download_button.setToolTip("Download the latest official Stockfish release from GitHub.")
+        self.download_button = make_button("Download…", "secondary", 30)
+        if sys.platform == "win32":
+            self.download_button.setToolTip(
+                f"Download the latest official Stockfish for Windows from {STOCKFISH_GITHUB_URL}"
+            )
+        else:
+            self.download_button.setToolTip("Stockfish downloads are Windows-only. Install Stockfish with your package manager.")
         self.download_button.clicked.connect(self._download_clicked)
         path_row.addWidget(self.download_button)
         layout.addLayout(path_row)
@@ -555,6 +567,13 @@ class SettingsDialog(QDialog):
         self.show_coords = QCheckBox("Draw coordinates on the board")
         self.show_coords.setChecked(self.cfg.overlay.show_coordinates)
         layout.addWidget(self.show_coords)
+        self.show_buttons = QCheckBox("Show the auto-detect, swap-side and keybinds buttons on the overlay")
+        self.show_buttons.setToolTip(
+            "Three small buttons at the end of the move panel: one finds the board on screen, "
+            "one makes it the other side's move, and one lists every hotkey."
+        )
+        self.show_buttons.setChecked(self.cfg.overlay.show_buttons)
+        layout.addWidget(self.show_buttons)
         outline_row = QHBoxLayout()
         self.outline_board = QCheckBox("Keep the board outline when the overlay is off")
         self.outline_board.setToolTip(
@@ -793,6 +812,9 @@ class SettingsDialog(QDialog):
         downloading = self._download is not None
         for widget in self._stockfish_widgets:
             widget.setEnabled(stockfish or (widget is self.download_button and downloading))
+        if sys.platform != "win32":
+            # The download is the Windows build of Stockfish.
+            self.download_button.setEnabled(False)
         for widget in self._builtin_widgets:
             widget.setEnabled(builtin)
         self._refresh_stockfish_status()
@@ -820,7 +842,7 @@ class SettingsDialog(QDialog):
             self._set_status(f"Found: {found}", ACCENT)
         else:
             self._set_status(
-                "Stockfish not found — click Download, or point to stockfish.exe. "
+                "Stockfish not found — click Download…, or point to stockfish.exe. "
                 "Until then the built-in engine is used.",
                 TEXT_MUTED,
             )
@@ -841,9 +863,11 @@ class SettingsDialog(QDialog):
             self.download_button.setEnabled(False)
             self._set_status("Cancelling…", TEXT_MUTED)
             return
+        if not self._confirm_download():
+            return
         self.progress.show()
         self.progress.setValue(0)
-        self._set_status("Contacting GitHub for the official Stockfish release…", TEXT_MUTED)
+        self._set_status(f"Contacting GitHub ({STOCKFISH_GITHUB_URL})…", TEXT_MUTED)
         # No parent: the worker thread must never outlive its QObject.
         self._download = StockfishDownloader()
         self._download.progress.connect(self._download_progress)
@@ -852,6 +876,31 @@ class SettingsDialog(QDialog):
         self.download_button.setText("Cancel download")
         self._download.start()
 
+    def _confirm_download(self) -> bool:
+        """Ask before downloading, showing exactly where the file comes from."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Download Stockfish?")
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(
+            "Chess Helper will download the official Stockfish engine from GitHub:<br><br>"
+            f'<a href="{STOCKFISH_GITHUB_URL}">{STOCKFISH_GITHUB_URL}</a>'
+        )
+        box.setInformativeText(
+            f"File: {STOCKFISH_ZIP_NAME} (latest release, about 80 MB).\n"
+            "It is saved in Chess Helper's settings folder and used instead of the built-in engine.\n\n"
+            "Do you want to download it?"
+        )
+        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        for label in box.findChildren(QLabel):
+            label.setOpenExternalLinks(True)
+        download = box.addButton("Download", QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(download)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is download
+
     def _download_progress(self, value: int, text: str) -> None:
         self.progress.setValue(value)
         self._set_status(text, TEXT_MUTED)
@@ -859,7 +908,7 @@ class SettingsDialog(QDialog):
     def _download_done(self) -> None:
         self._download = None
         self.progress.hide()
-        self.download_button.setText("Download")
+        self.download_button.setText("Download…")
         self._engine_changed()
 
     def _download_finished(self, path: str) -> None:
@@ -1049,6 +1098,7 @@ class SettingsDialog(QDialog):
         self.only_my_turn.setChecked(defaults.overlay.only_my_turn)
         self.show_opponent.setChecked(defaults.overlay.show_opponent_best)
         self.show_coords.setChecked(defaults.overlay.show_coordinates)
+        self.show_buttons.setChecked(defaults.overlay.show_buttons)
         self.beep.setChecked(defaults.ui.beep_on_move)
         self.volume_row.setValue(defaults.ui.sound_volume)
         for event, combo in self.sound_combos.items():
@@ -1104,6 +1154,7 @@ class SettingsDialog(QDialog):
         o.only_my_turn = self.only_my_turn.isChecked()
         o.show_opponent_best = self.show_opponent.isChecked()
         o.show_coordinates = self.show_coords.isChecked()
+        o.show_buttons = self.show_buttons.isChecked()
         r = self.cfg.recognition
         r.score_threshold = self.score_row.value() / 100.0
         r.cluster_threshold = self.cluster_row.value() / 1000.0

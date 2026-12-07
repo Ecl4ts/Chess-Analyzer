@@ -88,6 +88,20 @@ def set_overlay_styles(hwnd: int) -> None:
         pass
 
 
+def set_floating_panel_styles(hwnd: int) -> None:
+    """Like the overlay, but clickable: no-activate tool window hidden from
+    screen capture (so it never covers the board in a scan)."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        ex = user32.GetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE)
+        ex |= WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        user32.SetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE, ex)
+        user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE)
+    except Exception:
+        pass
+
+
 def raise_no_activate(hwnd: int) -> None:
     if sys.platform != "win32" or not hwnd:
         return

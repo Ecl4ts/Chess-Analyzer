@@ -562,6 +562,44 @@ ANIM_BADGE_MS = 260.0    # numbered badge popping in
 ANIM_TOTAL_MS = 2 * ANIM_STAGGER_MS + ANIM_GROW_MS + max(ANIM_RIPPLE_MS, ANIM_BADGE_MS) + 40.0
 
 FLASH_MS = 1800.0  # frame drawn around a newly found board
+GLOW_REACH = 20.0  # how far the board frame's glow fades out, in pixels
+
+
+def paint_glow_frame(
+    painter: QPainter, frame: QRectF, colour: QColor, strength: float = 1.0, line_width: float = 2.5
+) -> None:
+    """A neon-style rounded frame: a soft halo fading outwards, the solid
+    line, and a thin bright core. ``strength`` (0–1) scales everything.
+
+    Only thin strokes along the edge are drawn (no full-board fill), so this
+    stays cheap during the 60 fps arrow animation."""
+    strength = max(0.0, min(1.0, strength))
+    if strength <= 0.0:
+        return
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    halo = QColor(colour)
+    step = 1.5
+    reach = GLOW_REACH
+    d = reach
+    while d > 0.0:
+        fall = math.exp(-((d / (reach * 0.5)) ** 2))
+        halo.setAlphaF(0.5 * fall * strength)
+        painter.setPen(QPen(halo, step + 0.6))
+        painter.drawRoundedRect(frame.adjusted(-d, -d, d, d), 5.0 + d, 5.0 + d)
+        d -= step
+    # A little glow on the inside edge too, so the line looks lit from within.
+    for inset, alpha in ((2.0, 0.38), (4.0, 0.2), (6.0, 0.08)):
+        halo.setAlphaF(alpha * strength)
+        painter.setPen(QPen(halo, 2.2))
+        painter.drawRoundedRect(frame.adjusted(inset, inset, -inset, -inset), 4.0, 4.0)
+    line = QColor(colour)
+    line.setAlphaF(0.95 * strength)
+    painter.setPen(QPen(line, line_width))
+    painter.drawRoundedRect(frame, 5.0, 5.0)
+    core = QColor(colour).lighter(155)
+    core.setAlphaF(0.85 * strength)
+    painter.setPen(QPen(core, max(1.0, line_width * 0.4)))
+    painter.drawRoundedRect(frame, 5.0, 5.0)
 
 HUD_ROW = 38.0
 HUD_ALT_ROW = 20.0
@@ -585,8 +623,11 @@ def draw_hud(
     accent: QColor,
     muted: bool = False,
     alternatives: Sequence[tuple] = (),
+    reserve_right: float = 0.0,
 ) -> None:
     """Panel under the board.
+
+    ``reserve_right`` keeps the end of row 1 free for the overlay buttons.
 
     Row 1: small label, then the move (or a grey status message such as
     "Waiting for opponent's move…"), its evaluation and engine details.
@@ -619,7 +660,8 @@ def draw_hud(
     )
 
     left = x + 18
-    right = x + width - 10
+    right = x + width - 10 - max(0.0, reserve_right)
+    alt_right = x + width - 10
     move_font = painter.font()
     move_font.setPointSizeF(11.5 if muted else 13.5)
     move_font.setBold(not muted)
@@ -661,6 +703,7 @@ def draw_hud(
         )
 
     if alternatives:
+        right = alt_right
         row = QRectF(left, y + HUD_ROW - 4, right - left, HUD_ALT_ROW)
         cursor = row.left()
         bold = QFont(info_font)
@@ -762,6 +805,24 @@ class OverlayWindow(QWidget):
         # Arrow geometry for the current arrows; recomputed only when they change.
         self._layout_key: Optional[tuple] = None
         self._layout: tuple[list[dict], list[list[QPointF]], list[Optional[QPointF]]] = ([], [], [])
+        # Room kept free at the end of the panel for the clickable buttons.
+        self._button_reserve = 0.0
+
+    def set_button_reserve(self, pixels: float) -> None:
+        pixels = max(0.0, float(pixels))
+        if pixels != self._button_reserve:
+            self._button_reserve = pixels
+            self.update()
+
+    def board_rect(self) -> QRectF:
+        """The watched board, in this window's coordinates."""
+        return QRectF(self._board_rect)
+
+    def hud_rect(self) -> Optional[QRectF]:
+        """Where the move panel is drawn (None when it is hidden)."""
+        if not self._show_hud or not self._content_visible or self._board_rect.isNull():
+            return None
+        return self._hud_rect()
 
     def configure(
         self,
@@ -940,8 +1001,9 @@ class OverlayWindow(QWidget):
 
     def _arrow_area(self) -> QRect:
         """Screen area the arrows, badges and landing ripple can reach."""
-        # (also covers the board frame and its flash, up to ~24 px outside)
-        margin = max(28.0, self._board_rect.width() / 16.0 + self._width + 8.0)
+        # (also covers the glowing board frame and its flash: up to
+        # 19 px gap + GLOW_REACH + pen outside the board)
+        margin = max(19.0 + GLOW_REACH + 4.0, self._board_rect.width() / 16.0 + self._width + 8.0)
         area = self._board_rect.adjusted(-margin, -margin, margin, margin).toAlignedRect()
         return area.intersected(self.rect())
 
@@ -1020,6 +1082,7 @@ class OverlayWindow(QWidget):
                 self._accent,
                 self._muted,
                 self._hud_alternatives(),
+                self._button_reserve,
             )
         painter.end()
 
@@ -1144,11 +1207,7 @@ class OverlayWindow(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         if steady:
             painter.setOpacity(max(0.35, self._opacity))
-            colour = QColor(self._outline_colour)
-            colour.setAlpha(210)
-            pen = QPen(colour, 2.0)
-            painter.setPen(pen)
-            painter.drawRoundedRect(rect.adjusted(-2, -2, 2, 2), 4, 4)
+            paint_glow_frame(painter, rect.adjusted(-3, -3, 3, 3), self._outline_colour)
         if flashing:
             # Snap in from slightly outside the board, pulse, then fade out.
             settle = _ease_out_cubic(min(1.0, flash / 320.0))
@@ -1159,14 +1218,7 @@ class OverlayWindow(QWidget):
             alpha = fade_in * fade_out * pulse
             painter.setOpacity(1.0)
             frame = rect.adjusted(-gap, -gap, gap, gap)
-            glow = QColor(self._outline_colour)
-            glow.setAlphaF(0.35 * alpha)
-            painter.setPen(QPen(glow, 9.0))
-            painter.drawRoundedRect(frame, 7, 7)
-            line = QColor(self._outline_colour)
-            line.setAlphaF(alpha)
-            painter.setPen(QPen(line, 3.5))
-            painter.drawRoundedRect(frame, 6, 6)
+            paint_glow_frame(painter, frame, self._outline_colour, strength=alpha, line_width=3.5)
             inner = QColor(255, 255, 255, int(170 * alpha))
             painter.setPen(QPen(inner, 1.0))
             painter.drawRoundedRect(frame.adjusted(2.5, 2.5, -2.5, -2.5), 4, 4)

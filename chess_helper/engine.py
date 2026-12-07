@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ctypes
 import hashlib
 import logging
 import os
@@ -24,16 +23,6 @@ log = logging.getLogger(__name__)
 
 USER_AGENT = f"ChessHelper/{APP_VERSION}"
 _MIN_EXE_SIZE = 100_000
-
-
-def _avx2_available() -> bool:
-    if sys.platform != "win32":
-        return False
-    try:
-        # PF_AVX2_INSTRUCTIONS_AVAILABLE = 40
-        return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))
-    except Exception:
-        return False
 
 
 def _stockfish_exes(folder: Path, newest_first: bool = False) -> list[Path]:
@@ -144,6 +133,32 @@ def stockfish_hint_problem(hint: str) -> str:
     return ""
 
 
+STOCKFISH_GITHUB_URL = "https://github.com/official-stockfish/Stockfish"
+STOCKFISH_ZIP_NAME = "stockfish-windows-x86-64-universal.zip"
+STOCKFISH_DOWNLOAD_URL = f"{STOCKFISH_GITHUB_URL}/releases/latest/download/{STOCKFISH_ZIP_NAME}"
+
+
+def _release_digest(tag: str) -> str:
+    """GitHub's "sha256:…" digest for the zip in release ``tag`` ("" if unknown).
+
+    Best effort: the zip is still checked for damage when this is unavailable.
+    """
+    import requests
+
+    api = f"https://api.github.com/repos/official-stockfish/Stockfish/releases/tags/{tag}"
+    try:
+        response = requests.get(
+            api, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}, timeout=20
+        )
+        response.raise_for_status()
+        for asset in response.json().get("assets", []):
+            if str(asset.get("name", "")).lower() == STOCKFISH_ZIP_NAME:
+                return str(asset.get("digest") or "")
+    except Exception as exc:
+        log.info("Could not fetch the Stockfish checksum: %s", exc)
+    return ""
+
+
 class DownloadCancelled(Exception):
     pass
 
@@ -195,41 +210,17 @@ class StockfishDownloader(QObject):
         try:
             import requests
 
-            self._emit(self.progress, 2, "Looking up the latest Stockfish release…")
-            api = "https://api.github.com/repos/official-stockfish/Stockfish/releases/latest"
-            headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
-            response = requests.get(api, headers=headers, timeout=20)
-            response.raise_for_status()
-            release = response.json()
-            assets = release.get("assets", [])
-            tag = str(release.get("tag_name", "latest")).lstrip("v")
+            self._emit(self.progress, 2, "Looking up the latest Stockfish release on GitHub…")
+            headers = {"User-Agent": USER_AGENT}
+            # The /latest/download/ link redirects to /download/<tag>/<file>;
+            # read the tag from that redirect without downloading anything yet.
+            response = requests.get(STOCKFISH_DOWNLOAD_URL, headers=headers, allow_redirects=False, timeout=20)
+            location = response.headers.get("Location", "")
+            if response.status_code not in (301, 302, 303, 307, 308) or "/releases/download/" not in location:
+                raise RuntimeError(f"GitHub did not return the Stockfish download (HTTP {response.status_code}).")
+            tag = location.split("/releases/download/", 1)[1].split("/", 1)[0]
             tag = "".join(ch for ch in tag if ch.isalnum() or ch in "._-") or "latest"
             self._check_cancel()
-
-            wanted_avx2 = _avx2_available()
-            names = [
-                "stockfish-windows-x86-64-avx2.zip" if wanted_avx2 else "stockfish-windows-x86-64-sse41-popcnt.zip",
-                "stockfish-windows-x86-64-sse41-popcnt.zip",
-                "stockfish-windows-x86-64.zip",
-            ]
-            chosen = None
-            for wanted in names:
-                chosen = next((a for a in assets if a.get("name", "").lower() == wanted), None)
-                if chosen:
-                    break
-            if chosen is None:
-                chosen = next(
-                    (
-                        a
-                        for a in assets
-                        if "windows" in a.get("name", "").lower()
-                        and a.get("name", "").lower().endswith(".zip")
-                        and "avx512" not in a.get("name", "").lower()
-                    ),
-                    None,
-                )
-            if chosen is None:
-                raise RuntimeError("No Windows Stockfish download found in the latest release.")
 
             root = appdata_dir() / "stockfish"
             target_dir = root / tag
@@ -241,15 +232,15 @@ class StockfishDownloader(QObject):
                 self._emit(self.finished, str(existing[0]))
                 return
 
-            url = chosen["browser_download_url"]
-            total = int(chosen.get("size", 0))
-            digest = str(chosen.get("digest") or "")
+            digest = _release_digest(tag)
+            self._check_cancel()
             root.mkdir(parents=True, exist_ok=True)
             archive = root / f"stockfish-{tag}.zip.part"
             sha = hashlib.sha256()
-            self._emit(self.progress, 5, "Downloading Stockfish…")
-            with requests.get(url, headers={"User-Agent": USER_AGENT}, stream=True, timeout=60) as r:
+            self._emit(self.progress, 5, "Downloading Stockfish from GitHub…")
+            with requests.get(STOCKFISH_DOWNLOAD_URL, headers=headers, stream=True, timeout=60) as r:
                 r.raise_for_status()
+                total = int(r.headers.get("Content-Length") or 0)
                 received = 0
                 with open(archive, "wb") as fh:
                     for chunk in r.iter_content(chunk_size=1024 * 256):
