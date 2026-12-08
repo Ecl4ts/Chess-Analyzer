@@ -55,6 +55,8 @@ from .piece_id import (
 from .position import build_board_from_classification, describe_status, match_observed_position
 from .settings_ui import SettingsDialog
 from .theme import apply_theme
+from .update_ui import UpdateManager
+from . import updater
 from .vision import (
     Classification,
     ExtractedBoard,
@@ -146,6 +148,8 @@ class Controller(QObject):
         self._analysis_fen = ""
         self._capture_error_shown = False
         self._modal_open = False
+        # UpdateManager, set by run_app once the window exists.
+        self.updates = None
         # Consecutive scans whose best legal match still contradicts the
         # screen. One can be an animation frame; two in a row means drift.
         self._conflict_streak = 0
@@ -187,6 +191,14 @@ class Controller(QObject):
         self._update_timer_state()
         # Open the chosen sound files now so the first one plays without delay.
         QTimer.singleShot(800, self._preload_sounds)
+
+    def show_changelog(self) -> None:
+        if self.updates is not None and not self._modal_open:
+            self.updates.show_changelog()
+
+    def check_for_updates(self) -> None:
+        if self.updates is not None and not self._modal_open:
+            self.updates.check(manual=True)
 
     def quit(self) -> None:
         if self.quitting:
@@ -1684,15 +1696,19 @@ class Controller(QObject):
             self._touch()
             return
         if not self._analysis_wanted():
-            self.engine.stop()
             self.thinking = False
             self.analysis_paused = True
             self.best_info = {}
-            self._set_status(
-                "Paused",
-                "",
-                "Waiting for your turn. Turn off “Only show advice on my turn” to analyse both sides.",
-            )
+            if self.cfg.engine.ponder and self.cfg.engine.kind != "builtin":
+                # Prepare answers to their likely replies while they think.
+                # A rescan of the same position leaves a running ponder alone.
+                limits = dataclasses.replace(self.cfg.engine, multipv=self._search_lines())
+                self.engine.ponder(self.board.fen(), limits)
+                footer = "Waiting for your turn. Thinking ahead about their likely replies."
+            else:
+                self.engine.stop()
+                footer = "Waiting for your turn. Turn off “Only show advice on my turn” to analyse both sides."
+            self._set_status("Paused", "", footer)
             self._update_overlay()
             self._touch()
             return
@@ -1712,6 +1728,10 @@ class Controller(QObject):
 
     def _search_lines(self) -> int:
         o = self.cfg.overlay
+        if o.arrows <= 1 and not o.candidates:
+            # Only the best move is drawn, so extra lines would just slow
+            # Stockfish down (about 40% to the same depth with 3 lines).
+            return 1
         lines = max(self.cfg.engine.multipv, o.arrows)
         if o.candidates:
             lines = max(lines, o.candidates)
@@ -2119,13 +2139,18 @@ def run_app(argv: Optional[list[str]] = None) -> int:
     sys.excepthook = excepthook
     window.show()
 
-    if cfg.first_run and not cfg.board.rect:
+    updates = UpdateManager(controller, window, cfg)
+    controller.updates = updates
+    first_install = cfg.first_run and not cfg.board.rect
+    if first_install:
         cfg.first_run = False
         try:
             save_config(cfg)
         except Exception:
             logging.exception("Could not save first-run flag")
-        QTimer.singleShot(650, controller.select_board)
+    # Shows "What's new" once per version, then (first install only) starts
+    # board selection, then checks GitHub for a newer release.
+    updates.startup(first_install, controller.select_board if first_install else None)
 
     try:
         code = app.exec()
@@ -2134,5 +2159,11 @@ def run_app(argv: Optional[list[str]] = None) -> int:
             controller.engine.shutdown()
         except Exception:
             logging.exception("Engine shutdown failed")
+    if updates.relaunch_exe is not None:
+        try:
+            updater.relaunch(updates.relaunch_exe)
+            logging.info("Started the updated %s", updates.relaunch_exe)
+        except Exception:
+            logging.exception("Could not start the updated exe")
     logging.info("Exiting with code %s", code)
     return code

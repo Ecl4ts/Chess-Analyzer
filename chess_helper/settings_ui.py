@@ -403,10 +403,22 @@ class SettingsDialog(QDialog):
         for n in (1, 2, 3):
             self.multipv.addItem(str(n), n)
         self.multipv.setCurrentIndex(max(0, min(2, self.cfg.engine.multipv - 1)))
+        self.multipv.setToolTip(
+            "How many lines Stockfish searches. When the overlay draws only the best move "
+            "and candidate moves are off, it searches 1 line, which is about 40% faster."
+        )
         grid.addWidget(self.multipv, 1, 1)
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
         layout.addLayout(grid)
+        self.ponder = QCheckBox("Think ahead on the opponent's turn")
+        self.ponder.setToolTip(
+            "While your opponent thinks, Stockfish analyses their most likely replies. "
+            "If they play one of them, the best move shows up almost instantly. "
+            "Uses the CPU during their turn."
+        )
+        self.ponder.setChecked(self.cfg.engine.ponder)
+        layout.addWidget(self.ponder)
         self._stockfish_widgets: list[QWidget] = [
             self.path_edit,
             self.browse_button,
@@ -416,6 +428,7 @@ class SettingsDialog(QDialog):
             self.threads,
             self.hash_mb,
             self.multipv,
+            self.ponder,
         ]
 
         layout.addSpacing(4)
@@ -716,6 +729,13 @@ class SettingsDialog(QDialog):
         self.close_tray = QCheckBox("Close to the system tray instead of quitting")
         self.close_tray.setChecked(self.cfg.ui.close_to_tray)
         layout.addWidget(self.close_tray)
+        self.check_updates = QCheckBox("Check for updates when Chess Helper starts")
+        self.check_updates.setChecked(self.cfg.ui.check_updates)
+        self.check_updates.setToolTip(
+            "Looks for a newer release on GitHub a few seconds after start-up and asks before "
+            "installing anything. You can also check from the tray menu."
+        )
+        layout.addWidget(self.check_updates)
         note = QLabel("Settings, learned pieces, logs and debug images are stored in %APPDATA%\\ChessHelper.")
         note.setProperty("role", "small")
         note.setWordWrap(True)
@@ -1076,6 +1096,7 @@ class SettingsDialog(QDialog):
         self.threads.setValue(defaults.engine.threads)
         self.hash_mb.setValue(defaults.engine.hash_mb)
         self.multipv.setCurrentIndex(0)
+        self.ponder.setChecked(defaults.engine.ponder)
         self.builtin_depth_row.setValue(defaults.engine.builtin_depth)
         self.builtin_time_row.setValue(defaults.engine.builtin_movetime_ms)
         self.interval_row.setValue(defaults.capture.interval_ms)
@@ -1104,6 +1125,7 @@ class SettingsDialog(QDialog):
         for event, combo in self.sound_combos.items():
             self._fill_sound_combo(combo, defaults.ui.sounds.get(event, "none"))
         self.close_tray.setChecked(defaults.ui.close_to_tray)
+        self.check_updates.setChecked(defaults.ui.check_updates)
         self.score_row.setValue(int(round(defaults.recognition.score_threshold * 100)))
         self.cluster_row.setValue(int(round(defaults.recognition.cluster_threshold * 1000)))
         self.change_row.setValue(int(round(defaults.capture.pixel_change_threshold * 20)))
@@ -1132,6 +1154,7 @@ class SettingsDialog(QDialog):
         e.threads = self.threads.value()
         e.hash_mb = self.hash_mb.value()
         e.multipv = self.multipv.currentData()
+        e.ponder = self.ponder.isChecked()
         e.builtin_depth = self.builtin_depth_row.value()
         e.builtin_movetime_ms = self.builtin_time_row.value()
         c = self.cfg.capture
@@ -1167,5 +1190,6 @@ class SettingsDialog(QDialog):
             for event, combo in self.sound_combos.items()
         }
         u.close_to_tray = self.close_tray.isChecked()
+        u.check_updates = self.check_updates.isChecked()
         u.show_advanced = self.show_advanced.isChecked()
         self.accept()

@@ -9,7 +9,7 @@ from typing import Any
 
 APP_NAME = "Chess Helper"
 APP_ID = "ChessHelper"
-APP_VERSION = "26.1.0"
+APP_VERSION = "26.2.0"
 
 DEFAULT_HOTKEYS = {
     "select_board": "Ctrl+Alt+B",
@@ -124,6 +124,9 @@ class EngineConfig:
     threads: int = 2
     hash_mb: int = 256
     multipv: int = 1
+    # Use the opponent's thinking time to analyse their likely replies, so the
+    # answer is ready (or nearly) as soon as they move. Stockfish only.
+    ponder: bool = True
     stockfish_path: str = ""
     builtin_depth: int = 4
     builtin_movetime_ms: int = 2000
@@ -136,8 +139,9 @@ class CaptureConfig:
     interval_ms: int = 120
     # Optional extra wait after the board stops changing.
     settle_ms: int = 0
-    # 1 = fixed settle delay after a change (<= 1.1.0), 2 = motion detection.
-    timing_version: int = 2
+    # 1 = fixed settle delay after a change (<= 1.1.0), 2 = motion detection,
+    # 3 = the extra settle delay was dropped once (26.2.0).
+    timing_version: int = 3
     auto_follow: bool = True
     pixel_change_threshold: float = 0.35  # percent of changed board pixels
 
@@ -192,6 +196,10 @@ class UiConfig:
     # Event -> sound key; see SOUND_EVENTS.
     sounds: dict[str, str] = field(default_factory=default_sounds)
     sound_volume: int = 80  # percent
+    # Version whose "What's new" pop-up was last shown ("" = never).
+    last_seen_version: str = ""
+    check_updates: bool = True
+    skipped_version: str = ""  # an update the user chose to skip
 
 
 @dataclass
@@ -252,15 +260,22 @@ def load_config() -> Config:
 
 def _migrate(cfg: Config, data: dict[str, Any]) -> None:
     capture = data.get("capture")
-    old = not isinstance(capture, dict) or capture.get("timing_version", 1) != 2
-    if old:
+    version = capture.get("timing_version", 1) if isinstance(capture, dict) else 1
+    if not isinstance(version, int):
+        version = 1
+    if version < 2:
         # Older versions saved their slow default timing; anything the user
         # changed by hand is kept.
         if cfg.capture.interval_ms == 500:
             cfg.capture.interval_ms = CaptureConfig.interval_ms
         if cfg.capture.settle_ms == 120:
             cfg.capture.settle_ms = CaptureConfig.settle_ms
-    cfg.capture.timing_version = 2
+    if version < 3:
+        # Motion detection already waits for the pieces to stop moving, so an
+        # extra settle delay only made every move slower. Drop it once; a
+        # value set again afterwards is kept.
+        cfg.capture.settle_ms = 0
+    cfg.capture.timing_version = 3
 
     if not isinstance(data.get("hotkeys_version"), int) or data["hotkeys_version"] < 2:
         # Ctrl+Alt+Space was the old "Scan now" default, but other programs
@@ -310,6 +325,7 @@ def _sanitize(cfg: Config) -> None:
     e.threads = _int(e.threads, d_engine.threads, 1, 32)
     e.hash_mb = _int(e.hash_mb, d_engine.hash_mb, 16, 4096)
     e.multipv = _int(e.multipv, d_engine.multipv, 1, 3)
+    e.ponder = _bool(e.ponder, d_engine.ponder)
     e.builtin_depth = _int(e.builtin_depth, d_engine.builtin_depth, 1, 8)
     e.builtin_movetime_ms = _int(e.builtin_movetime_ms, d_engine.builtin_movetime_ms, 100, 60000)
     if e.kind not in ("auto", "stockfish", "builtin"):
@@ -347,8 +363,11 @@ def _sanitize(cfg: Config) -> None:
     u = cfg.ui
     if not isinstance(u.window_geometry, str):
         u.window_geometry = ""
-    for name in ("show_advanced", "close_to_tray", "beep_on_move"):
+    for name in ("show_advanced", "close_to_tray", "beep_on_move", "check_updates"):
         setattr(u, name, _bool(getattr(u, name), getattr(d_ui, name)))
+    for name in ("last_seen_version", "skipped_version"):
+        value = getattr(u, name)
+        setattr(u, name, value.strip()[:32] if isinstance(value, str) else "")
     u.sound_volume = _int(u.sound_volume, d_ui.sound_volume, 0, 100)
     from .sounds import is_valid_key
 

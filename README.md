@@ -206,3 +206,17 @@ build.ps1          portable build script
   or platform you are using.
 - The engine's suggested move is only a recommendation; the user remains in
   control of the game.
+
+## Changelog and updates
+
+See [ChangeLog.md](ChangeLog.md). The app shows the newest section once after
+each update. On startup it checks the latest GitHub release; on Windows it can
+download, verify (SHA-256) and install the new exe itself. Turn the check off
+under Settings → *Check for updates on startup*.
+
+## License
+
+MIT License with a non-commercial condition; see [LICENSE](LICENSE). Personal,
+educational and other non-commercial use, changes and sharing are allowed;
+selling it or using it in a paid product or service is not. Stockfish is
+downloaded separately and keeps its own GPLv3 license.

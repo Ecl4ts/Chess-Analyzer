@@ -259,8 +259,16 @@ class MainWindow(QMainWindow):
         self.hotkey_hint.setProperty("role", "small")
         self.hotkey_hint.setWordWrap(True)
         layout.addWidget(self.hotkey_hint)
-        version = QLabel(f"v{APP_VERSION}")
+        version = QLabel(
+            f"v{APP_VERSION} · <a href='news' style='color: {TEXT_MUTED};'>What&#39;s new</a>"
+            f" · <a href='update' style='color: {TEXT_MUTED};'>Updates</a>"
+        )
         version.setProperty("role", "micro")
+        version.setTextFormat(Qt.TextFormat.RichText)
+        version.setToolTip("Show the changelog, or check GitHub for a newer version")
+        version.linkActivated.connect(
+            lambda link: self.controller.show_changelog() if link == "news" else self.controller.check_for_updates()
+        )
         layout.addWidget(version)
         return sidebar
 
@@ -493,6 +501,13 @@ class MainWindow(QMainWindow):
         self.tray_overlay_action = QAction("Show overlay", menu, checkable=True)
         self.tray_overlay_action.triggered.connect(self.controller.set_overlay_enabled)
         menu.addAction(self.tray_overlay_action)
+        menu.addSeparator()
+        news_action = QAction("What's new", menu)
+        news_action.triggered.connect(lambda: self.controller.show_changelog())
+        menu.addAction(news_action)
+        update_action = QAction("Check for updates", menu)
+        update_action.triggered.connect(lambda: self.controller.check_for_updates())
+        menu.addAction(update_action)
         menu.addSeparator()
         quit_action = QAction("Quit", menu)
         quit_action.triggered.connect(self.controller.quit)

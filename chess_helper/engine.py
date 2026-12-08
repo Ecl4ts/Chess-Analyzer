@@ -332,6 +332,13 @@ class EngineBridge(QObject):
         self._analysis_lock = threading.Lock()
         self._analysis: Optional[chess.engine.SimpleAnalysisResult] = None
         self._closed = False
+        # Pondering: results for positions analysed on the opponent's turn,
+        # keyed by _position_key. Only touched while holding _engine_lock.
+        self._ponder_cache: dict[str, dict] = {}
+        # (fen, pv) of the last search, used to guess the opponent's reply.
+        self._last_pv: tuple[str, list[str]] = ("", [])
+        # What the current (or last uninterrupted) ponder was started for.
+        self._ponder_job: tuple[int, str, tuple] = (-1, "", ())
 
     @property
     def last_engine(self) -> str:
@@ -363,6 +370,38 @@ class EngineBridge(QObject):
             target=self._run,
             args=(gen, cancel, fen, limits, path, kind),
             name="engine-analysis",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def ponder(self, fen: str, cfg: EngineConfig) -> None:
+        """Think on the opponent's turn without reporting anything.
+
+        ``fen`` is the position with the opponent to move. Their most likely
+        replies are analysed with the normal limits and cached, so the next
+        ``analyze`` of the position they actually reach can answer at once.
+        Any ``analyze`` or ``stop`` call interrupts it.
+        """
+        if self._closed:
+            return
+        path = "" if cfg.kind == "builtin" else find_stockfish(cfg.stockfish_path)
+        if not path:
+            self.stop()
+            return
+        job = (fen, (path, self._limits_key(cfg), cfg.multipv, cfg.threads, cfg.hash_mb))
+        if self._ponder_job == (self._generation, *job):
+            # Same position rescanned: keep the search (or its results) going.
+            return
+        self.stop()
+        self._cancel = threading.Event()
+        gen = self._generation
+        cancel = self._cancel
+        self._ponder_job = (gen, *job)
+        limits = EngineConfig(**vars(cfg))
+        self._thread = threading.Thread(
+            target=self._run_ponder,
+            args=(gen, cancel, fen, limits, path),
+            name="engine-ponder",
             daemon=True,
         )
         self._thread.start()
@@ -447,6 +486,21 @@ class EngineBridge(QObject):
         with self._engine_lock:
             if not self._active(gen, cancel):
                 return
+            hit = self._take_pondered(board, cfg, multipv)
+            if hit is not None:
+                payload = self._payload(hit["lines"], fen)
+                if payload and hit["complete"]:
+                    # Already searched to the full limits on their turn.
+                    self._last_pv = (fen, list(payload.get("pv") or []))
+                    payload["final"] = True
+                    payload["pondered"] = True
+                    self.finished.emit(payload)
+                    return
+                if payload:
+                    # Show the partial result now; the warm hash table makes
+                    # the search below catch up quickly.
+                    payload["pondered"] = True
+                    self.info.emit(payload)
             for attempt in (1, 2):
                 try:
                     engine = self._ensure_engine(path, cfg)
@@ -481,6 +535,8 @@ class EngineBridge(QObject):
                     if attempt == 2 or not self._active(gen, cancel):
                         raise
                     lines.clear()
+            if lines.get(1):
+                self._last_pv = (fen, list(lines[1].get("pv") or []))
         if not self._active(gen, cancel):
             return
         payload = self._payload(lines, fen)
@@ -488,6 +544,124 @@ class EngineBridge(QObject):
             raise RuntimeError("Stockfish returned no analysis")
         payload["final"] = True
         self.finished.emit(payload)
+
+    # ---- pondering ------------------------------------------------------
+    PONDER_REPLIES = 3  # how many opponent replies to prepare, best first
+
+    @staticmethod
+    def _position_key(board: chess.Board) -> str:
+        # Pieces, side to move, castling and en passant; not the clocks.
+        return board.epd()
+
+    @staticmethod
+    def _limits_key(cfg: EngineConfig) -> tuple[int, int]:
+        return (int(cfg.depth), int(cfg.movetime_ms))
+
+    def _take_pondered(self, board: chess.Board, cfg: EngineConfig, multipv: int) -> Optional[dict]:
+        """Pop the pondered result for ``board`` if it can stand in for a search."""
+        hit = self._ponder_cache.pop(self._position_key(board), None)
+        self._ponder_cache.clear()
+        if not hit or len(hit["lines"]) < multipv:
+            return None
+        lines = {i: dict(hit["lines"][i]) for i in sorted(hit["lines"]) if i <= multipv}
+        complete = hit["complete"] and hit["limits"] == self._limits_key(cfg)
+        return {"lines": lines, "complete": complete}
+
+    def _predicted_reply(self, board: chess.Board) -> Optional[chess.Move]:
+        """The reply the last search expected, if the user played its best move."""
+        fen, pv = self._last_pv
+        if not fen or len(pv) < 2:
+            return None
+        try:
+            before = chess.Board(fen)
+            before.push(chess.Move.from_uci(pv[0]))
+            if self._position_key(before) != self._position_key(board):
+                return None
+            reply = chess.Move.from_uci(pv[1])
+        except (ValueError, AssertionError):
+            return None
+        return reply if board.is_legal(reply) else None
+
+    def _search(
+        self,
+        engine: chess.engine.SimpleEngine,
+        board: chess.Board,
+        limit: chess.engine.Limit,
+        multipv: int,
+        gen: int,
+        cancel: threading.Event,
+    ) -> tuple[dict[int, dict], bool]:
+        """Run one silent search. Returns its lines and whether it hit the limit."""
+        lines: dict[int, dict] = {}
+        with engine.analysis(board, limit, multipv=multipv) as analysis:
+            with self._analysis_lock:
+                self._analysis = analysis
+            try:
+                if not self._active(gen, cancel):
+                    analysis.stop()
+                for raw in analysis:
+                    if not self._active(gen, cancel):
+                        analysis.stop()
+                        break
+                    info = self._parse_info(raw, self._engine_name)
+                    if info is not None:
+                        lines[info["multipv"]] = info
+            finally:
+                with self._analysis_lock:
+                    self._analysis = None
+        # stop() bumps the generation, so a search that was interrupted is
+        # never mistaken for one that reached its limit.
+        return lines, self._active(gen, cancel)
+
+    def _run_ponder(self, gen: int, cancel: threading.Event, fen: str, cfg: EngineConfig, path: str) -> None:
+        board = chess.Board(fen)
+        if board.is_game_over(claim_draw=True):
+            return
+        limit = chess.engine.Limit(depth=max(1, cfg.depth), time=max(0.1, cfg.movetime_ms / 1000.0))
+        with self._engine_lock:
+            if not self._active(gen, cancel):
+                return
+            self._ponder_cache.clear()
+            try:
+                engine = self._ensure_engine(path, cfg)
+                replies: list[chess.Move] = []
+                hint = self._predicted_reply(board)
+                if hint is not None:
+                    replies.append(hint)
+                asked = False
+                index = 0
+                while index < self.PONDER_REPLIES and self._active(gen, cancel):
+                    if index >= len(replies):
+                        if asked:
+                            break
+                        asked = True
+                        # A quick look from the opponent's side for their best tries.
+                        quick = chess.engine.Limit(depth=min(12, max(1, cfg.depth)), time=0.4)
+                        count = max(1, min(self.PONDER_REPLIES, board.legal_moves.count()))
+                        found, _ = self._search(engine, board, quick, count, gen, cancel)
+                        for i in sorted(found):
+                            move = chess.Move.from_uci(found[i]["best_move"])
+                            if move not in replies:
+                                replies.append(move)
+                        continue
+                    child = board.copy(stack=False)
+                    child.push(replies[index])
+                    index += 1
+                    if child.is_game_over(claim_draw=True):
+                        continue
+                    multipv = max(1, min(cfg.multipv, child.legal_moves.count() or 1))
+                    lines, complete = self._search(engine, child, limit, multipv, gen, cancel)
+                    if lines:
+                        self._ponder_cache[self._position_key(child)] = {
+                            "lines": lines,
+                            "complete": complete,
+                            "limits": self._limits_key(cfg),
+                        }
+            except (chess.engine.EngineTerminatedError, chess.engine.EngineError, OSError) as exc:
+                log.info("Pondering stopped: %s", exc)
+                self._close_engine()
+            except Exception:
+                log.exception("Pondering failed")
 
     @staticmethod
     def _parse_info(raw: dict, engine_name: str) -> Optional[dict]:

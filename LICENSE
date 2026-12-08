@@ -1,0 +1,37 @@
+MIT License (Non-Commercial)
+
+Copyright (c) 2026 Ecl4ts
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+Non-commercial condition: the rights granted above do not include the right
+to use the Software, or any work derived from it, for commercial purposes.
+"Commercial purposes" means selling, licensing or renting the Software or a
+derived work; charging a fee for access to it, for hosting it or for support
+services related to it; or including it in any product or service that is
+sold or provided for a fee or other compensation. Personal, educational and
+other non-commercial use, modification and redistribution are allowed. For
+commercial use, ask the copyright holder for a separate license. This
+condition must be kept together with the notice above in all copies and
+derived works.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Third-party software: Stockfish is not part of this Software. It is
+downloaded separately and is licensed under the GNU General Public License v3.
+Other bundled libraries (such as Qt for Python and python-chess) keep their
+own licenses.
